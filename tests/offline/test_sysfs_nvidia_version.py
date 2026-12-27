@@ -40,7 +40,7 @@ static struct module fixture_module;
 static struct kobject modules;
 #define THIS_MODULE (&fixture_module)
 static bool nv_rs_sysfs_nvidia_linked;
-static int warnings, link_result, create_result, linked;
+static int warnings, link_result, create_failures, linked;
 static const char *release = "620.73.04";
 /* The one file of the directory: the loader's, ours or none. */
 static const struct attribute loader_file = { "version", 0444 }, *file = &loader_file;
@@ -65,10 +65,14 @@ static void sysfs_remove_file(struct kobject *dir, const struct attribute *attr)
 static int sysfs_create_file(struct kobject *dir, const struct attribute *attr)
 {
     assert(dir == &fixture_module.mkobj.kobj && !file);
-    if (create_result == 0)
-        file = attr;
-    return create_result;
+    if (create_failures > 0) {
+        create_failures--;
+        return -12;
+    }
+    file = attr;
+    return 0;
 }
+static void msleep(unsigned int ms) { assert(ms > 0); }
 
 %s
 
@@ -78,8 +82,11 @@ static void show(const char *when)
 
     if (file == &loader_file)
         strcpy(buf, "loader\n");
-    else if (file)
-        assert(nv_rs_sysfs_version.show(&nv_rs_sysfs_version, &fixture_module.mkobj, buf) == (ssize_t)strlen(buf));
+    else if (file) {
+        ssize_t length = nv_rs_sysfs_version.show(&nv_rs_sysfs_version, &fixture_module.mkobj, buf);
+
+        assert(length == (ssize_t)strlen(buf));
+    }
     printf("%%s linked=%%d warnings=%%d %%s", when, linked, warnings, buf);
 }
 
@@ -87,7 +94,7 @@ int main(int argc, char **argv)
 {
     assert(argc == 3);
     link_result = atoi(argv[1]);
-    create_result = atoi(argv[2]);
+    create_failures = atoi(argv[2]);
     fixture_module.mkobj.kobj.parent = &modules;
     nv_rs_sysfs_nvidia_add();
     show("added");
@@ -121,10 +128,10 @@ class SysfsNvidiaVersion(unittest.TestCase):
                            check=True)
             cls.binaries[const] = binary
 
-    def check(self, link_result, create_result, expected):
+    def check(self, link_result, create_failures, expected):
         for const, binary in self.binaries.items():
             with self.subTest(const=const):
-                out = subprocess.run([str(binary), str(link_result), str(create_result)], check=True,
+                out = subprocess.run([str(binary), str(link_result), str(create_failures)], check=True,
                                      capture_output=True, text=True).stdout
                 self.assertEqual(out.splitlines(), expected)
 
@@ -136,9 +143,13 @@ class SysfsNvidiaVersion(unittest.TestCase):
         self.check(-17, 0, ["added linked=0 warnings=0 loader", "later linked=0 warnings=0 loader",
                             "removed linked=0 warnings=0 loader"])
 
-    def test_a_failed_file_is_reported_and_the_link_is_still_removed(self):
-        self.check(0, -12, ["added linked=1 warnings=1 none", "later linked=1 warnings=1 none",
-                            "removed linked=0 warnings=1 none"])
+    def test_creation_is_tried_again(self):
+        self.check(0, 4, ["added linked=1 warnings=0 620.73.04", "later linked=1 warnings=0 580.178.04",
+                          "removed linked=0 warnings=0 none"])
+
+    def test_a_file_that_cannot_be_made_is_reported_and_the_link_is_still_removed(self):
+        self.check(0, 5, ["added linked=1 warnings=1 none", "later linked=1 warnings=1 none",
+                          "removed linked=0 warnings=1 none"])
 
 
 if __name__ == "__main__":

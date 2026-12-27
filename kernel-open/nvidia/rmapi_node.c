@@ -1628,14 +1628,21 @@ static struct module_attribute nv_rs_sysfs_version = __ATTR(version, 0444, nv_rs
 static void nv_rs_sysfs_nvidia_add(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
+    int tries = 5;
 
     if (!module->parent || sysfs_create_link_nowarn(module->parent, module, "nvidia") != 0)
         return;
     nv_rs_sysfs_nvidia_linked = true;
     /* Removal is by name, so this takes away the MODULE_VERSION file the module loader made. */
     sysfs_remove_file(module, &nv_rs_sysfs_version.attr);
-    if (sysfs_create_file(module, &nv_rs_sysfs_version.attr) != 0)
-        pr_warn("nvidia_rs: no /sys/module/nvidia/version; flatpak apps will not find the NVIDIA GL runtime\n");
+    /* Only memory can be missing here, and the loader's file cannot be put back without the same allocation. */
+    while (sysfs_create_file(module, &nv_rs_sysfs_version.attr) != 0) {
+        if (--tries == 0) {
+            pr_warn("nvidia_rs: no /sys/module/nvidia/version; flatpak apps will not find the NVIDIA GL runtime\n");
+            return;
+        }
+        msleep(20);
+    }
 }
 
 /* Waits for a running read of `version`, which takes nv_rs_rmapi_lock: call it without that lock and before the RM
