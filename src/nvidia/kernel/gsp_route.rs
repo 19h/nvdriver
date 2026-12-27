@@ -2872,7 +2872,9 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
         0x2080_1823 => {
             cpu_rm_info::patch_bus_info_list(v2, 4, n, g.boot_id().arch_family(), || g.link_caps())
         }
-        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n, g.boot_id().arch_family()),
+        0x2080_0102 => {
+            cpu_rm_info::patch_gpu_info_list(v2, 4, n, g.boot_id().arch_family(), g.uptime_s())
+        }
         _ => {}
     }
 }
