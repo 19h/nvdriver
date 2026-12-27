@@ -556,6 +556,12 @@ ref_check() { # ref_check WHAT RC
 }
 
 # ---------------------------------------------------------------------------------------------
+# One prepare per directory (fd 8, held until it exits): the config must not record another one's files.
+prepare_lock() {
+    command -v flock > /dev/null || die "flock (util-linux) is required"
+    exec 8> "$PREP/.prepare.lock" && flock -n 8 || die "another prepare is running in $PREP"
+}
+
 prepare() {
     [ "$(id -u)" != 0 ] || die "run prepare as your normal user; it calls sudo only to add firmware files"
     local t
@@ -564,6 +570,7 @@ prepare() {
         command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"
     done
     mkdir -p "$PREP" || die "cannot create $PREP"
+    prepare_lock
     # the config is what `run` trusts: none of an earlier prepare may stay valid for this one's module or references
     rm -f "$CONF"
 
@@ -1261,8 +1268,7 @@ EOF
     for f in $REF_FILES; do
         [ ! -f "$PREP/$f" ] || cp -p "$PREP/$f" "$RUN/reference/" || die_disarmed "cannot snapshot $PREP/$f into $RUN"
     done
-    [ "$OVERCLOCK" != 1 ] || cp "$stage/reference-clock-check.json" "$RUN/reference/" \
-        || die_disarmed "cannot copy the checked reference results into $RUN"
+    [ "$OVERCLOCK" != 1 ] || oc_snapshot_reference "$stage"
     command -v lspci > /dev/null && timeout -k 10 30 lspci -vv -s "$BDF" > "$RUN/lspci-before.txt" 2>&1
     dmesg > "$RUN/dmesg-before.txt" 2>&1
 
@@ -1433,6 +1439,9 @@ oc_stage_reference() { # oc_stage_reference STAGEDIR
         && sha_ok "$1/reference-clock-check.json" "$(cfg SHA256_reference_clock_check)" \
         || die "$PREP/reference-clock-check.json does not match the prepared config; rerun prepare with OVERCLOCK=1"
 }
+oc_snapshot_reference() { # oc_snapshot_reference STAGEDIR: over the copy made from the user's directory
+    cp "$1/reference-clock-check.json" "$RUN/reference/" || die_disarmed "cannot copy the checked reference results into $RUN"
+}
 oc_write() { # oc_write STEP CORE MEMORY (from the host side: the namespace shows a /sys/module of its own)
     # shellcheck disable=SC2016
     step "$1" "$B_OC_SET" bash -c 'echo "$2" > "$1/gpc_clk_offset_mhz" && echo "$3" > "$1/mem_clk_offset_mhz"' \
@@ -1480,6 +1489,10 @@ overclock_stage() {
     step tensor "$B_TENSOR" "${NS[@]}" python3 "$REPO/tools/vm/tensor_fp32_bench.py"
     gate "the tensor benchmark"
     required "tensor benchmark"
+    if [ "$STEP_RC" -ne 0 ]; then
+        OC_VERDICT="tensor benchmark failed (rc $STEP_RC), clock offsets not raised"
+        return
+    fi
     oc_check oc0 0 0
     if [ "$STEP_RC" -ne 0 ]; then
         OC_VERDICT="results wrong or not checked before any clock offset (rc $STEP_RC)"

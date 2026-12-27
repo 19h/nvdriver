@@ -10,7 +10,9 @@ A memory offset that is too high can corrupt results without an Xid or a CUDA er
 The offsets are read through NVML before and after; --core and --mem say what they must be (NVML's units: a memory
 offset of 1000 is +500 MHz). --offsets-only reads them and checks nothing else.
 
-Needs libnvidia-ml.so.1 and, without --offsets-only, PyTorch. Prints one JSON object.
+Needs libnvidia-ml.so.1 and, without --offsets-only, PyTorch. Prints one JSON object. A driver call that hangs cannot be
+ended from in here, so run it under a time limit, as the trial does:
+  timeout -k 10 180 python3 tools/clock_offset_check.py --core 0 --mem 0
 Exit status: 0 correct, 1 wrong data (also when a later check could not run), 2 could not run, 3 the offsets are not
 the expected ones.
 """
