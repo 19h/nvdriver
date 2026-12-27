@@ -265,9 +265,12 @@ copy_if_changed "$OUT/Makefile.tmp.$$" "$OUT/Makefile"
 rm -f "$OUT/Makefile.tmp.$$"
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_BUILD/.config" 2>/dev/null; then export LLVM=1; fi
-# A clang chosen for the host programs rejects the GCC flags of a GCC-built kernel, which keeps its own compiler.
-if grep -q '^CONFIG_CC_IS_GCC=y$' "$KERNEL_BUILD/.config" 2>/dev/null \
-    && "${KBUILD_CC:-gcc}" --version 2>/dev/null | grep -q clang; then KBUILD_CC=; fi
+# GCC and clang reject each other's kernel flags: a compiler of the kind that did not build the kernel is used for the
+# host programs only, and the kernel tree keeps its own (gcc, or clang through LLVM=1).
+if [ -n "$KBUILD_CC" ]; then
+    case "$("$KBUILD_CC" --version 2>/dev/null)" in *clang*) other=GCC ;; *) other=CLANG ;; esac
+    if grep -q "^CONFIG_CC_IS_$other=y\$" "$KERNEL_BUILD/.config" 2>/dev/null; then KBUILD_CC=; fi
+fi
 [ -z "$KBUILD_CC" ] || set -- "CC=$KBUILD_CC" "$@"
 # The mingw rule of utils.mk, which a shell script cannot include.
 case "${CROSS_COMPILE:-}" in *mingw*) unset CROSS_COMPILE ;; esac

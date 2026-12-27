@@ -342,6 +342,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             ("GCC", "clang version 21", mingw, [], ""),
             ("GCC", "gcc 15", arm, ["CC=guest-cc"], arm),
             ("CLANG", "clang version 21", arm, ["CC=guest-cc"], arm),
+            ("CLANG", "gcc 15", arm, [], arm),
         ):
             with self.subTest(built_by=built_by, version=version, prefix=prefix), \
                     tempfile.TemporaryDirectory() as work:
