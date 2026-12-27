@@ -156,6 +156,31 @@ step slow 5 bash -c 'kill -INT "$1"' _ $$; echo "slow rc $STEP_RC"
         self.stop(fail="oc_reset=1", NO_REBOOT="1")
         self.assertIn("reason=clock offsets good up to 120:500; the clock offsets 0:0 could not be set", self.summary)
 
+    def test_failed_tensor_benchmark_raises_nothing(self):
+        result, calls = self.stage(fail="tensor=1")
+        self.assertEqual(result.stdout.strip(), "0 tensor benchmark failed (rc 1), clock offsets not raised")
+        self.assertEqual(calls, ["step tensor", "required tensor benchmark"])
+
+    def test_checker_gets_the_checked_reference(self):
+        # the user's file changes after the check, and the run's snapshot of that directory takes the changed one
+        body = functions("oc_stage_reference", "oc_snapshot_reference", "oc_check") + """
+die() { echo "die $1"; exit 1; }
+cfg() { :; }
+sha_ok() { :; }
+step() { while [ "$1" != --reference ]; do shift; done; echo "$2"; cat "$2"; }
+PREP=$RUN/prep; mkdir -p "$PREP" "$RUN/stage" "$RUN/reference"; echo checked > "$PREP/reference-clock-check.json"
+"""
+        result, _ = self.shell("""oc_stage_reference "$RUN/stage"; echo changed > "$PREP/reference-clock-check.json"
+cp "$PREP/reference-clock-check.json" "$RUN/reference/"; oc_snapshot_reference "$RUN/stage"; oc_check oc1 60 0""", body)
+        path, content = result.stdout.splitlines()
+        self.assertTrue(path.endswith("/reference/reference-clock-check.json"), path)
+        self.assertEqual(content, "checked", result.stderr)
+
+    def test_second_prepare_in_the_same_directory_is_refused(self):
+        body = functions("prepare_lock") + '\ndie() { echo "die $1"; exit 1; }\nPREP=$RUN\n'
+        result, _ = self.shell('prepare_lock; echo first; (exec 8>&-; prepare_lock; echo second)', body)
+        self.assertRegex(result.stdout, r"^first\ndie another prepare is running in ")
+
     def test_reference_of_another_preparation_is_refused(self):
         body = functions("oc_stage_reference") + """
 die() { echo "die $1"; exit 1; }
