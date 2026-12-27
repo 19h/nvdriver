@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Ada trial's clock offset stage and its result checker, without a GPU."""
+"""The Ada trial's clock offset and gpu_unlock stages, and the result checker, without a GPU."""
 from contextlib import redirect_stdout
 import io
 import json
@@ -31,13 +31,14 @@ step() {
     esac
     case " $FAIL " in *" $name="*) STEP_RC=${FAIL##*"$name="}; STEP_RC=${STEP_RC%% *} ;; esac
     if [ "$name" = nvenc ]; then echo "nvenc: 16 of 16 simultaneous encodes complete, 1 distinct output(s)" > "$RUN/nvenc.out"; fi
+    if [ "$name" = gpu_unlock ]; then printf '%s\n' "$DMESG" > "$RUN/dmesg-after-gpu_unlock.txt"; fi
     return "$STEP_RC"
 }
 gate() { case "$STEP_RC" in 124|137) finish "$1 timed out" ;; esac; }
 required() { [ "$STEP_RC" -eq 0 ] || echo "required $1" >> "$RUN/calls"; }
 finish() { echo "finish $1"; exit 9; }
 NS=(ns) PREP=/prep REPO=/repo BDF=0000:01:00.0
-B_TENSOR=1 B_OC_SET=1 B_OC=1 B_NVENC=1 NVENC_STREAMS=16 OC_ACTIVE=0 STEP_RC=0
+B_TENSOR=1 B_OC_SET=1 B_OC=1 B_NVENC=1 NVENC_STREAMS=16 B_UNLOCK=1 OC_ACTIVE=0 STEP_RC=0
 """
 
 # for the script's own gate and finish; UNHEALTHY names the step after which the kernel is unhealthy
@@ -61,11 +62,12 @@ def functions(*names):
 
 
 class TrialStage(unittest.TestCase):
-    def shell(self, command, body, fail="", steps="60:0 120:0 120:500", **env):
+    def shell(self, command, body, fail="", steps="60:0 120:0 120:500", dmesg="", **env):
         with tempfile.TemporaryDirectory() as run:
             result = subprocess.run(
                 ["bash", "-c", STUBS + body + "\n" + command],
-                env={"PATH": "/usr/bin:/bin", "RUN": run, "FAIL": fail, "OC_STEPS": steps, **env},
+                env={"PATH": "/usr/bin:/bin", "RUN": run, "FAIL": fail, "OC_STEPS": steps,
+                     "DMESG": dmesg, **env},
                 capture_output=True, text=True, check=False, timeout=60)
             calls, summary = Path(run) / "calls", Path(run) / "summary.txt"
             self.summary = summary.read_text() if summary.exists() else ""
@@ -137,10 +139,12 @@ class TestOverclockStage(TrialStage):
     def test_time_limit_counts_every_step(self):
         body = functions("worst_case_minutes") + """
 TRIAL_FORM=620 OVERCLOCK=1 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI=1 B_CUDA_BASIC=1 B_PARITY=1"""
-        got = [self.shell("worst_case_minutes", body, steps=steps)[0].stdout
-               for steps in ("60:0 120:0 120:500", "60:0\n120:0\n120:500", "60:0")]
+        got = [int(self.shell("worst_case_minutes", body, steps=steps, GPU_UNLOCK_DIR=unlock)[0].stdout)
+               for steps, unlock in (("60:0 120:0 120:500", ""), ("60:0\n120:0\n120:500", ""), ("60:0", ""),
+                                     ("60:0", "/dir"))]
         self.assertEqual(got[0], got[1])
-        self.assertGreater(int(got[1]), int(got[2]))
+        self.assertGreater(got[1], got[2])
+        self.assertGreater(got[3], got[2])
 
     def test_nothing_is_raised_when_stock_clocks_already_fail(self):
         result, calls = self.stage(fail="oc0=1")
@@ -173,6 +177,30 @@ TRIAL_FORM=620 OVERCLOCK=1 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI
         default = re.search(r"^OC_STEPS=\$\{OC_STEPS:-(.*)\}$", SCRIPT.read_text(), re.M).group(1)
         result, _ = self.shell('oc_steps_valid "$OC_STEPS"', functions("oc_steps_valid"), steps=default)
         self.assertEqual(result.returncode, 0)
+
+
+class TestGpuUnlockStage(TrialStage):
+    def stage(self, dmesg, fail=""):
+        with tempfile.NamedTemporaryFile("w+") as path:
+            path.write("/old\n")
+            path.flush()
+            body = functions("gpu_unlock_stage").replace("/sys/module/firmware_class/parameters/path", path.name)
+            result, calls = self.shell("gpu_unlock_stage /stage; echo loaded", body, fail=fail, dmesg=dmesg)
+            self.assertEqual(Path(path.name).read_text(), "/old\n", "firmware search path not restored")
+            return result, calls
+
+    def test_unlocked_card_goes_on(self):
+        result, _ = self.stage("[ 60.1] pci 0000:01:00.0: gpu_unlock: unlocked")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "loaded"), result.stderr)
+
+    def test_nvidia_rs_is_not_loaded_unless_this_card_was_unlocked(self):
+        for dmesg, fail in (("pci 0000:01:00.0: gpu_unlock: unlock failed (-110)", ""),
+                            ("pci 0000:02:00.0: gpu_unlock: unlocked", ""), ("", ""),
+                            ("pci 0000:01:00.0: gpu_unlock: unlocked", "gpu_unlock=1")):
+            with self.subTest(dmesg=dmesg, fail=fail):
+                result, _ = self.stage(dmesg, fail)
+                self.assertEqual(result.returncode, 9)
+                self.assertIn("nvidia_rs not loaded", result.stdout)
 
 
 class TestClockOffsetCheck(unittest.TestCase):

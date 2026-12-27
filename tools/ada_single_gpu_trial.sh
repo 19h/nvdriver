@@ -52,6 +52,12 @@
 # difference ends the series. The offsets go back to 0 at the end. tools/vm/tensor_fp32_bench.py runs before it and
 # tools/nvenc_sessions.sh (simultaneous encodes) after it.
 #
+# GPU_UNLOCK_DIR=<dir> loads the out-of-tree gpu_unlock module (https://github.com/Zagitta/gpu-unlock, GPL-2.0, not part
+# of this repository) before nvidia_rs: <dir>/gpu_unlock.ko built for this kernel, and its firmware files under
+# <dir>/firmware/gpu-unlock/<version>/. Nothing of it is installed. It resets the GPU (FLR) and needs a card that no
+# driver has used since power-on: shut the machine down completely before the test boot, and add `nomodeset` to its
+# command line. If it fails, the card can stay without a picture until the power is off again.
+#
 # result=pass in summary.txt means every step completed; it is no parity verdict (the stock reference results
 # are kept beside the run, in RUN/reference, for comparing afterwards).
 # The kernel log is streamed to disk the whole time. After every step: taint and stuck-task check; a
@@ -184,11 +190,12 @@ FWPROF_DIR=$FW_ROOT/nvidia/$TRIAL_REL
 FWPROF_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
 # Step budgets in seconds (the watchdog adds 60 s of grace to each).
 B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3 B_VULKAN=120 B_MODPROBE=60
-B_TENSOR=60 B_OC_SET=30 B_OC=150 B_NVENC=150 NVENC_STREAMS=16
+B_TENSOR=60 B_OC_SET=30 B_OC=150 B_NVENC=150 NVENC_STREAMS=16 B_UNLOCK=90
 VULKAN=${VULKAN:-0}
 OVERCLOCK=${OVERCLOCK:-0}
 OC_STEPS=${OC_STEPS:-60:0 120:0 120:500 120:1000}
 OC_ACTIVE=0   # 1 from the first raised clock offset until 0:0 was read back
+GPU_UNLOCK_DIR=${GPU_UNLOCK_DIR:-}
 VULKAN_MODULES="nvidia_rs_modeset nvidia_rs_drm"
 VULKAN_LIBS="libGLX_nvidia libnvidia-glcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls libEGL_nvidia libnvidia-eglcore"
 # the system libraries the NVIDIA Vulkan ICD needs even without a display; a server install lacks some of them
@@ -498,6 +505,8 @@ vulkan_deps() { # vulkan_deps DIR
 }
 
 worst_case_minutes() {
+    local unlock=0
+    [ -z "$GPU_UNLOCK_DIR" ] || unlock=$(( B_UNLOCK + 70 ))
     if [ "$TRIAL_FORM" != 580 ]; then
         local perf_prof=0 oc=0 steps
         # shellcheck disable=SC2206 # split as oc_steps_valid and overclock_stage do
@@ -505,7 +514,7 @@ worst_case_minutes() {
         [ "$OVERCLOCK" != 1 ] || oc=$(( B_TENSOR + B_NVENC + 2 * 70 + (${#steps[@]} + 2) * (B_OC_SET + B_OC + 2 * 70) ))
         [ "${SKIP_PERF:-0}" = 1 ] || perf_prof=$(( PERF_RUNS * (B_PERF + 70) ))
         echo $(( (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY + 6 * 70 \
-                  + perf_prof + oc + 240 + 59) / 60 ))
+                  + perf_prof + oc + unlock + 240 + 59) / 60 ))
         return
     fi
     local perf=0
@@ -513,7 +522,7 @@ worst_case_minutes() {
     local vk=0
     [ "$VULKAN" != 1 ] || vk=$(( $(vulkan_deps "$PREP" | wc -l) * (B_MODPROBE + 70) + 2 * (B_INSMOD + 70) + B_VULKAN + 70 ))
     echo $(( (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY \
-              + 7 * 70 + perf + vk + 240 + 59) / 60 ))
+              + 7 * 70 + perf + vk + unlock + 240 + 59) / 60 ))
 }
 
 # The reference run's health gate (AGENTS.md section 2): new oops/machine-check/soft-lockup taint bits or a task
@@ -1138,8 +1147,18 @@ run() {
     for m in $CONFLICTING_MODULES; do
         [ ! -e "/sys/module/$m" ] || die "module $m is loaded; this must be a fresh test boot"
     done
+    local unlock_note="" start_word=YES
+    if [ -n "$GPU_UNLOCK_DIR" ]; then
+        [ ! -e /sys/module/gpu_unlock ] || die "gpu_unlock is loaded already; GPU_UNLOCK_DIR loads it in the trial"
+        [ -d "$GPU_UNLOCK_DIR/firmware/gpu-unlock" ] || die "$GPU_UNLOCK_DIR/firmware/gpu-unlock missing"
+        cp "$GPU_UNLOCK_DIR/gpu_unlock.ko" "$stage/gpu_unlock.ko" && cp -r "$GPU_UNLOCK_DIR/firmware" "$stage/gpu-unlock-fw" \
+            || die "cannot copy gpu_unlock from $GPU_UNLOCK_DIR into $stage"
+        [ "$(modinfo -F vermagic "$stage/gpu_unlock.ko" | cut -d' ' -f1)" = "$krel" ] || die "gpu_unlock.ko was not built for $krel"
+        case " $(cat /proc/cmdline) " in *" nomodeset "*) ;; *) die "GPU_UNLOCK_DIR needs nomodeset on the kernel command line" ;; esac
+        unlock_note="gpu_unlock $(modinfo -F version "$stage/gpu_unlock.ko") loaded by the trial, sha256 $(sha_of "$stage/gpu_unlock.ko")"
+        start_word=UNLOCK
+    fi
     # gpu_unlock (out-of-tree pre-driver register unlocker) acts only on its `targets`: refuse when it has any.
-    local unlock_note=""
     if [ -e /sys/module/gpu_unlock ]; then
         case " $(cat /proc/cmdline) " in
             *" gpu_unlock.targets="*) die "gpu_unlock.targets= is on the kernel command line; drop it (or blacklist gpu_unlock) for the test boot" ;;
@@ -1179,14 +1198,15 @@ $holders"
     cat <<EOF
 
 nvidia_rs trial on $BDF ($(cfg DEVID)), kernel $krel, module $PREP/nvidia_rs.ko as checked (copy: $KO; git $(cfg GIT_REV)).
-After you type YES the text console is switched off: the screen freezes or goes dark and stays so.
+After you type $start_word the text console is switched off: the screen freezes or goes dark and stays so.
 All results go to $PREP/run-<time>/. At the end, or when a step hangs, the machine restarts by
 itself (sysrq: sync, read-only remount, restart). Worst case about $(worst_case_minutes) minutes; if nothing has
 happened after that, press the reset button. Then boot normally and run: bash $SELF report
 EOF
-    printf 'Type YES to start: '
+    [ -z "$GPU_UNLOCK_DIR" ] || printf '\n%s\n\n' "gpu_unlock resets the GPU first. If that fails, there may be no picture until the machine has been switched off."
+    printf 'Type %s to start: ' "$start_word"
     read -r b
-    [ "$b" = YES ] || die "not started"
+    [ "$b" = "$start_word" ] || die "not started"
     # the prompt may have been open a while: the kernel must still be as healthy as when the checks above ran
     # (same TAINT0 baseline, so a stop bit raised meanwhile stops here)
     local t_now stuck_now
@@ -1259,6 +1279,7 @@ EOF
     dmesg -n 1
     sync
 
+    [ -z "$GPU_UNLOCK_DIR" ] || gpu_unlock_stage "$stage"
     # shellcheck disable=SC2086
     step insmod "$B_INSMOD" insmod "$KO" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
     gate "insmod"
@@ -1384,6 +1405,20 @@ EOF
     fi
     if [ "$VULKAN" = 1 ] && [ "$passed" = 1 ] && [ -z "$REQUIRED_FAILED" ]; then vulkan_stage "$stage"; fi
     finish "all steps ran${failed:+$failed)}" "$passed"
+}
+
+# GPU_UNLOCK_DIR: the staged gpu_unlock module, with its firmware found through firmware_class's search path for this one
+# load. Its init succeeds even when the unlock did not, so the kernel log decides. nvidia_rs is not loaded after a
+# failure: gpu_unlock then keeps the GPU's registers and its buffers until power-off.
+gpu_unlock_stage() { # gpu_unlock_stage STAGEDIR
+    local path=/sys/module/firmware_class/parameters/path old
+    old=$(cat "$path") && printf '%s' "$1/gpu-unlock-fw" > "$path" || finish "cannot set the firmware search path"
+    step gpu_unlock "$B_UNLOCK" insmod "$1/gpu_unlock.ko" "targets=$BDF"
+    printf '%s\n' "$old" > "$path"
+    gate "gpu_unlock"
+    grep -F 'gpu_unlock: ' "$RUN/dmesg-after-gpu_unlock.txt" > "$RUN/gpu_unlock.txt"
+    [ "$STEP_RC" -eq 0 ] && grep -qF "$BDF: gpu_unlock: unlocked" "$RUN/gpu_unlock.txt" \
+        || finish "gpu_unlock did not unlock $BDF (rc $STEP_RC, see gpu_unlock.txt); nvidia_rs not loaded"
 }
 
 oc_write() { # oc_write STEP CORE MEMORY (from the host side: the namespace shows a /sys/module of its own)
@@ -1518,6 +1553,7 @@ report() {
         echo "--- ${r%.txt}; driver profile $(sed -n 's/^gsp_rm: //p' "$run/info.txt" 2>/dev/null) ($run/$r)"
         grep -E 'ga10x: (615|gmc|GSP-RM|RUSD|gsp|ucodes|booter|fwsec|WPR2|boot failed|unload|static info|heap|BAR1|GR0|runlists|events|internal control|kernel-side)|nvidia_rs: ga10x_gsp_rm' "$run/$r" | tail -n 80
     done
+    [ -f "$run/gpu_unlock.txt" ] && { echo "--- gpu_unlock"; cat "$run/gpu_unlock.txt"; }
     for f in first_open smi_L capture_cuda_basic parity perf1 vulkan tensor oc0 oc1 oc2 oc3 oc4 oc5 oc6 oc_final nvenc; do
         [ -f "$run/$f.out" ] && { echo "--- $f"; tail -c 2000 "$run/$f.out"; echo; }
     done
