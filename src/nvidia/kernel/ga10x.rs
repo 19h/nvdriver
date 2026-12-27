@@ -1456,6 +1456,14 @@ impl Ga10xGpu {
         }
     }
 
+    /// The size this GPU's GSP-RM takes for the clock-domain info `0x2080_9029`, `None` when it is not known.
+    fn clk_domains_info_bytes(&self) -> Option<usize> {
+        let gmc_major = self
+            .gmc()
+            .then(|| nv_rs_core::profile::current().major());
+        nv_rs_core::gpu::gsp_clk_offset::get_info_bytes(gmc_major)
+    }
+
     /// Queries and caches MIG GPU instance memory sizes (`[FULL, HALF, QUARTER, EIGHTH]`)
     /// matching stock 580.178.04 `memmgrSetPartitionableMem_IMPL` (`0x2080_0a51`) +
     /// `kmigmgrLoadStaticInfo_KERNEL` (`0x2080_0a66`) + `gpuGetVmmuSegmentSize` (`0x2080_017e`)
@@ -1609,7 +1617,18 @@ impl Ga10xGpu {
         if !need_gpc && !need_mem {
             return true;
         }
-        let sizes_ok = self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
+        let Some(info_bytes) = self.clk_domains_info_bytes() else {
+            ga10x_gsp::note(
+                self.pci,
+                b"GSP clock offsets not applied: clock-domain info size of this GSP-RM release not known (gpc, mem MHz)\0",
+                i64::from(gpc_mhz) as u64,
+                i64::from(mem_mhz) as u64,
+                0,
+                0,
+            );
+            return true;
+        };
+        let sizes_ok = self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_INFO, info_bytes)
             && self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES)
             && self.ctrl_size_matches(co::CMD_CLK_DOMAINS_SET_CONTROL, co::CONTROL_BYTES);
         if !sizes_ok {
@@ -1625,9 +1644,9 @@ impl Ga10xGpu {
             client,
             subdev,
             co::CMD_CLK_DOMAINS_GET_INFO,
-            &mut buf[..co::GET_INFO_BYTES],
+            &mut buf[..info_bytes],
         ) {
-            Ok((0, true)) => co::parse_prog_domains(&buf[..co::GET_INFO_BYTES]),
+            Ok((0, true)) => co::parse_prog_domains(&buf[..info_bytes]),
             _ => None,
         };
         let mut completed = false;
@@ -1995,19 +2014,25 @@ impl Ga10xGpu {
             return Ok(());
         }
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
-        if client == 0
-            || subdev == 0
-            || !self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
-        {
-            self.clk_domains_discovered = true;
-            return Ok(());
-        }
-        let raw = ga10x_gsp::alloc_zeroed(co::GET_INFO_BYTES);
+        let info_bytes = match self.clk_domains_info_bytes() {
+            Some(bytes)
+                if client != 0
+                    && subdev != 0
+                    && self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_INFO, bytes) =>
+            {
+                bytes
+            }
+            _ => {
+                self.clk_domains_discovered = true;
+                return Ok(());
+            }
+        };
+        let raw = ga10x_gsp::alloc_zeroed(info_bytes);
         if raw.is_null() {
             return Err(0x51); // NV_ERR_NO_MEMORY
         }
-        // SAFETY: `alloc_zeroed` succeeded and returned `co::GET_INFO_BYTES` writable zeroed bytes.
-        let buf = unsafe { core::slice::from_raw_parts_mut(raw, co::GET_INFO_BYTES) };
+        // SAFETY: `alloc_zeroed` succeeded and returned `info_bytes` writable zeroed bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(raw, info_bytes) };
         let res = match self.rm_control_with_copyback(
             client,
             subdev,
@@ -8365,6 +8390,111 @@ mod tests {
                 });
             });
         }
+    }
+
+    /// A clock offset on a GMCAPI-release GSP-RM: the clock-domain info goes out in that release's size, its
+    /// records are read where that release has them, and the offsets are sent. 620 moved the records by 4 bytes in a
+    /// 908 B block; with 580's 904 B GSP-RM refuses the request and no offset is applied.
+    #[test]
+    fn clock_offsets_use_the_info_layout_of_the_gsp_rm_release() {
+        use nv_rs_core::gpu::gsp_clk_offset as co;
+        use nv_rs_core::gpu::gsp_rpc::{NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
+        use nv_rs_core::profile;
+        const H: usize = RM_CONTROL_HEADER_BYTES;
+        const AT: usize = RPC_HEADER_BYTES + H;
+        /// The other tests run without a driver profile.
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                profile::select(None);
+            }
+        }
+        // GSP-RM's reply to the control request with sequence `seq`
+        let reply = |seq: u32, cmd: u32, params: &[u8]| {
+            let mut r = std::vec![0u8; AT + params.len()];
+            let len = r.len() as u32;
+            r[..32].copy_from_slice(&crate::ga10x_gsp::test_gmc_rpc_header(function::GSP_RM_CONTROL, seq));
+            fw::wr32(&mut r, 8, len).unwrap();
+            fw::wr32(&mut r, RPC_HEADER_BYTES + 8, cmd).unwrap();
+            fw::wr32(&mut r, RPC_HEADER_BYTES + 16, params.len() as u32).unwrap();
+            r[AT..].copy_from_slice(params);
+            r
+        };
+        for (release, info_bytes, records) in [("615.71.09", 904usize, 8usize), ("620.73.04", 908, 12)] {
+            let index = profile::PROFILES.iter().position(|p| p.version == release).unwrap();
+            profile::select(Some(index));
+            let _release = Release;
+
+            let mut info = std::vec![0u8; info_bytes];
+            fw::wr32(&mut info, 0, 0xff).unwrap();
+            fw::wr32(&mut info, 4, 3).unwrap();
+            for (i, (domain, max)) in [(co::CLK_DOMAIN_GPCCLK, 1_000_000), (co::CLK_DOMAIN_MCLK, 3_000_000)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = records + i * 28;
+                fw::wr32(&mut info, at, 0x0101).unwrap();
+                fw::wr32(&mut info, at + 4, domain).unwrap();
+                fw::wr32(&mut info, at + 0x10, max).unwrap();
+                fw::wr32(&mut info, at + 0x14, (-1_000_000i32) as u32).unwrap();
+            }
+            let mut control = std::vec![0u8; co::CONTROL_BYTES];
+            fw::wr32(&mut control, 0, 0xff).unwrap();
+            fw::wr32(&mut control, 4, 3).unwrap();
+            let replies = [
+                reply(0, co::CMD_CLK_DOMAINS_GET_INFO, &info),
+                reply(1, co::CMD_CLK_DOMAINS_GET_CONTROL, &control),
+                reply(2, co::CMD_CLK_DOMAINS_SET_CONTROL, &control),
+            ];
+            let status = replies.each_ref().map(|r| (NVDM_TYPE_RM_RPC, &r[..]));
+            crate::ga10x_gsp::with_test_gmc_status(&status, |gsp| {
+                let applied = with_test_control_gpu(0x0007_0a02, gsp, || {
+                    let g = get(0x0007_0a02).unwrap();
+                    assert!(g.gmc());
+                    let done = g.apply_clock_offsets_locked(0xc1d0_0001, 0x2080_0001, 60, 500);
+                    (done, g.clk_gpc_tracker.applied_khz, g.clk_mem_tracker.applied_khz)
+                });
+                assert_eq!(applied, (true, 60_000, 250_000), "{release}");
+                let sent = |gsp: &mut Ga10xGsp, i| {
+                    let request = crate::ga10x_gsp::test_gmc_request(gsp, i, AT + co::CONTROL_BYTES);
+                    let rd = |at| fw::rd32(&request, at).unwrap();
+                    (
+                        (rd(RPC_HEADER_BYTES + 8), rd(RPC_HEADER_BYTES + 16) as usize),
+                        (rd(AT + 0x10), rd(AT + 0x40)),
+                    )
+                };
+                assert_eq!(sent(gsp, 0).0, (co::CMD_CLK_DOMAINS_GET_INFO, info_bytes), "{release}");
+                assert_eq!(sent(gsp, 1).0, (co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES));
+                assert_eq!(
+                    sent(gsp, 2),
+                    ((co::CMD_CLK_DOMAINS_SET_CONTROL, co::CONTROL_BYTES), (60_000, 250_000))
+                );
+            });
+        }
+    }
+
+    /// A release whose info size is not known gets no clock control at all, and no retry.
+    #[test]
+    fn clock_offsets_are_not_sent_to_a_release_with_an_unknown_info_size() {
+        use nv_rs_core::profile;
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                profile::select(None);
+            }
+        }
+        let index = profile::PROFILES.iter().position(|p| p.major() == 621).unwrap();
+        // the transport fails the test when a control is sent
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            profile::select(Some(index));
+            let _release = Release;
+            gsp.gmc = true;
+            with_test_control_gpu(0x0007_0a03, gsp, || {
+                let g = get(0x0007_0a03).unwrap();
+                assert!(g.apply_clock_offsets_locked(0xc1d0_0001, 0x2080_0001, 60, 500));
+                assert!(!g.clk_gpc_tracker.is_owned() && !g.clk_mem_tracker.is_owned());
+            });
+        });
     }
 
     #[test]

@@ -66,8 +66,10 @@ conditions are:
   `src/nvidia/src/gpu/gsp_clk_offset.rs`);
 - the three control IDs must have the expected parameter size in the active ABI's table
   (`ctrl_size_matches`, `ga10x.rs`): on the 580 path `0x2080_9029` (904 bytes),
-  `0x2080_9030` (1544) and `0x2080_d031` (1544) are all present at those sizes; in GMCAPI/615 mode an
-  absent table entry is tolerated;
+  `0x2080_9030` (1544) and `0x2080_d031` (1544) are all present at those sizes; in GMCAPI mode (615 and later)
+  an absent table entry is tolerated. `0x2080_9029` is 904 bytes on 615 and 908 on 620, whose domain records start
+  at `+0x0c` instead of `+0x08` (`gsp_clk_offset::get_info_bytes`). Its size on 621 is not known, so offsets are not
+  sent there and the log says so;
 - a live client/subdevice (`ga10x.rs`).
 
 The sequence is pure GSP-RM RPCs (no BAR0 writes):

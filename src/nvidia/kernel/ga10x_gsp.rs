@@ -7475,7 +7475,7 @@ fn rpc_wait_reads_its_reply_when_the_full_ring_has_no_overflow_slot() {
 /// A 615 transport over the DMA and GSP register fixtures: the status queue linked, `records` (NVDM type, payload)
 /// published in it one element each, and the posted ring full.
 #[cfg(test)]
-fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+pub(crate) fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
     with_test_gmc_pci(records, |gsp| {
         gsp.pci = ptr::null_mut();
         run(gsp)
@@ -7815,9 +7815,19 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
     });
 }
 
+/// The NVDM payload of request `index` that the driver put in the command queue of [`with_test_gmc_status`].
+#[cfg(test)]
+pub(crate) fn test_gmc_request(gsp: &mut Ga10xGsp, index: u32, len: usize) -> std::vec::Vec<u8> {
+    let (cmd, _) = Ga10xGsp::stat_queue_offset_gmc();
+    let entry = (1u32 << gsp_gmc::queue::element_align()) + index * gsp_gmc::queue::element_size_min();
+    let mut record = std::vec![0u8; ELEM_PAYLOAD + len];
+    gsp.shm.read(&mut gsp.dma, cmd + u64::from(entry), &mut record).unwrap();
+    record.split_off(ELEM_PAYLOAD)
+}
+
 /// An RM RPC header (`rpc_message_header_v`) for a 615 status record: `function` at 12, `sequence` at 24.
 #[cfg(test)]
-fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
+pub(crate) fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
     let mut p = [0u8; 32];
     fw::wr32(&mut p, 12, function).unwrap();
     fw::wr32(&mut p, 24, sequence).unwrap();
