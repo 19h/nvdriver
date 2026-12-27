@@ -46,6 +46,11 @@ status record length) are checked offline only; a second 615 boot after suspend/
 The form on master (the driver-profile framework, #692 and later, with the CodeRabbit review changes made while
 upstreaming it) has not run on hardware: every trial above used a build of the `nv615` / `nv615-renew` branches.
 
+**GSP-RM 620.73.04 on Ada (`ga10x_gsp_rm=620.73.04`).** One replacement-driver run on an RTX 4090 (AD102) with a build of
+PR #1202's head `50418539` (on master `799bb2b8`), against stock 620.73.04 (`HANDOFF.md`, section 0-AA): GSP-RM boot, `nvidia-smi` / `-L` /
+`-q` with GPU uptime, a CUDA round trip, and the CUDA parity suite with every field equal to stock except
+`pageable_memory_access`. Known gap: `FB_STATS_GET` (`0x2080132f`) returns `0xffff`. 621.73.03 has not run on hardware.
+
 ---
 
 ## Verified Workloads & Subsystem Parity (GV100 Tesla V100)
