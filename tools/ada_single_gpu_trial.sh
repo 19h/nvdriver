@@ -45,6 +45,13 @@
 # draw on the GPU, no image on the screen. It needs the system's Vulkan loader and a few X client libraries (`prepare` names a missing one); the NVIDIA Vulkan
 # libraries come from the extracted 580 package. nvidia_rs_drm is loaded with modeset=0, so nothing drives the display.
 #
+# OVERCLOCK=1 (driver profiles only; set it for both `prepare` and `run`) then raises the clock offsets in the steps of
+# OC_STEPS (CORE:MEMORY in the units of NVML, where a memory offset of 1000 is +500 MHz), through the module's
+# gpc_clk_offset_mhz and mem_clk_offset_mhz. At every step tools/clock_offset_check.py reads the offsets back through
+# NVML and compares results and video memory with the reference `prepare` made on the installed driver. The first
+# difference ends the series. The offsets go back to 0 at the end. tools/vm/tensor_fp32_bench.py runs before it and
+# tools/nvenc_sessions.sh (simultaneous encodes) after it.
+#
 # result=pass in summary.txt means every step completed; it is no parity verdict (the stock reference results
 # are kept beside the run, in RUN/reference, for comparing afterwards).
 # The kernel log is streamed to disk the whole time. After every step: taint and stuck-task check; a
@@ -177,7 +184,10 @@ FWPROF_DIR=$FW_ROOT/nvidia/$TRIAL_REL
 FWPROF_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
 # Step budgets in seconds (the watchdog adds 60 s of grace to each).
 B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3 B_VULKAN=120 B_MODPROBE=60
+B_TENSOR=60 B_OC_SET=30 B_OC=150 B_NVENC=150 NVENC_STREAMS=16
 VULKAN=${VULKAN:-0}
+OVERCLOCK=${OVERCLOCK:-0}
+OC_STEPS=${OC_STEPS:-60:0 120:0 120:500 120:1000}
 VULKAN_MODULES="nvidia_rs_modeset nvidia_rs_drm"
 VULKAN_LIBS="libGLX_nvidia libnvidia-glcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls libEGL_nvidia libnvidia-eglcore"
 # the system libraries the NVIDIA Vulkan ICD needs even without a display; a server install lacks some of them
@@ -192,6 +202,17 @@ export NVRS_BASE=$BASE   # children (__ns, __watchdog) must resolve the same pat
 PREP=$BASE/nvrs-ada
 CONF=$PREP/config
 
+# OC_STEPS: words of CORE:MEMORY, no more than +200 core and +2000 memory (+1000 MHz). A typo must not become a large offset.
+oc_steps_valid() { # oc_steps_valid STEPS
+    local s n=0
+    for s in $1; do
+        [[ "$s" =~ ^(0|[1-9][0-9]{0,3}):(0|[1-9][0-9]{0,3})$ ]] || return 1
+        [ "${BASH_REMATCH[1]}" -le 200 ] && [ "${BASH_REMATCH[2]}" -le 2000 ] || return 1
+        n=$((n + 1))
+    done
+    [ "$n" -gt 0 ]
+}
+
 log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
 # die once the watchdog runs but before anything touched the GPU: disarm it first, or it restarts the machine
@@ -205,7 +226,8 @@ sha_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 ref_release() { head -n 1 /proc/driver/nvidia/version 2>/dev/null | grep -oE '[[:space:]][0-9]+\.[0-9]+(\.[0-9]+)?([[:space:]]|$)' | head -n 1 | tr -d '[:space:]'; }
 REF_FILES="reference-parity.json reference-parity.err reference-perf.jsonl reference-perf.err reference-fb-stats.json
     reference-fb-stats.err reference-capture-cuda-basic.jsonl reference-cuda-basic.out reference-capture-smi-q.jsonl
-    reference-smi-q.out"
+    reference-smi-q.out reference-clock-check.json reference-clock-check.err reference-tensor.json reference-tensor.err
+    reference-nvenc.out"
 sha_ok() { [ -f "$1" ] && [ "$(sha_of "$1")" = "$2" ]; }
 cfg() { sed -n "s/^$1=//p" "$CONF" | tail -n 1; }
 write_atomic() { printf '%s\n' "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }
@@ -476,10 +498,12 @@ vulkan_deps() { # vulkan_deps DIR
 
 worst_case_minutes() {
     if [ "$TRIAL_FORM" != 580 ]; then
-        local perf_prof=0
+        local perf_prof=0 oc=0 steps
+        read -r -a steps <<< "$OC_STEPS"
+        [ "$OVERCLOCK" != 1 ] || oc=$(( B_TENSOR + B_NVENC + 2 * 70 + (${#steps[@]} + 2) * (B_OC_SET + B_OC + 2 * 70) ))
         [ "${SKIP_PERF:-0}" = 1 ] || perf_prof=$(( PERF_RUNS * (B_PERF + 70) ))
         echo $(( (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY + 6 * 70 \
-                  + perf_prof + 240 + 59) / 60 ))
+                  + perf_prof + oc + 240 + 59) / 60 ))
         return
     fi
     local perf=0
@@ -614,7 +638,7 @@ prepare() {
             nvidia-cusparse-cu12 nvidia-nvjitlink-cu12 nvidia-cuda-nvrtc-cu12 || die "pip install of the CUDA 12 libraries failed"
         mv "$PREP/cu12libs.tmp" "$PREP/cu12libs" && touch "$PREP/cu12libs/.ok"
     fi
-    if [ "${SKIP_PERF:-0}" != 1 ] && [ ! -f "$PREP/venv-cu128/.ok" ]; then
+    if { [ "${SKIP_PERF:-0}" != 1 ] || [ "$OVERCLOCK" = 1 ]; } && [ ! -f "$PREP/venv-cu128/.ok" ]; then
         # 580.178.04 supports CUDA <= 13.0, so the benchmark needs a CUDA 12.8 build of PyTorch.
         # Only the cu128 index (it also hosts torch's dependencies): a second index could win
         # with a newer non-cu128 build.
@@ -702,6 +726,23 @@ prepare() {
             [ "$took" -le $(( B_PERF / 2 )) ] \
                 || log "WARN: reference perf run $n took ${took}s, more than half the trial budget of ${B_PERF}s; consider SKIP_PERF=1"
         done
+    fi
+
+    if [ "$OVERCLOCK" = 1 ]; then
+        # the results every clock offset step is compared with, so they have to be right: at offset 0, no failure
+        timeout -k 10 "$B_OC" "$PREP/venv-cu128/bin/python" -W ignore "$REPO/tools/clock_offset_check.py" --core 0 --mem 0 \
+            > "$PREP/reference-clock-check.json" 2> "$PREP/reference-clock-check.err"
+        rc=$?
+        ref_check "clock offset check" "$rc"
+        [ "$rc" -eq 0 ] || die "the clock offset check failed on the installed driver (rc $rc, see $PREP/reference-clock-check.json): it needs offsets of 0 and correct results"
+        timeout -k 10 "$B_TENSOR" python3 "$REPO/tools/vm/tensor_fp32_bench.py" > "$PREP/reference-tensor.json" 2> "$PREP/reference-tensor.err"
+        rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference tensor benchmark failed (rc $rc)"
+        ref_check "tensor benchmark" "$rc"
+        rm -rf "${PREP:?}/nvenc"
+        timeout -k 10 "$B_NVENC" bash "$REPO/tools/nvenc_sessions.sh" "$NVENC_STREAMS" "$PREP/nvenc" > "$PREP/reference-nvenc.out" 2>&1
+        rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference encodes failed (rc $rc)"
+        ref_check "simultaneous encodes" "$rc"
+        log "$(tail -n 1 "$PREP/reference-nvenc.out")"
     fi
 
     local prepared_key
@@ -1065,6 +1106,12 @@ run() {
         done
         [ -x "$PREP/vulkan-smoke" ] && [ -f "$PREP/vklib/nvidia_icd.json" ] || die "the Vulkan test is not prepared; rerun prepare with VULKAN=1"
     fi
+    if [ "$OVERCLOCK" = 1 ]; then
+        [ "$TRIAL_FORM" != 580 ] || die "OVERCLOCK=1 is for a driver profile (set GSP_RM to its release)"
+        oc_steps_valid "$OC_STEPS" || die "OC_STEPS='$OC_STEPS' is not a list of CORE:MEMORY offsets up to 200:2000"
+        [ -f "$PREP/venv-cu128/.ok" ] && [ -s "$PREP/reference-clock-check.json" ] \
+            || die "the clock offset check is not prepared; rerun prepare with OVERCLOCK=1"
+    fi
     local krel ko_sha m tok list b f holders
     krel=$(cfg KREL); BDF=$(cfg BDF); ko_sha=$(cfg KO_SHA256)
     [ "$(uname -r)" = "$krel" ] || die "running kernel $(uname -r), prepared for $krel"
@@ -1167,6 +1214,7 @@ EOF
         echo "tainted before: $TAINT0"; echo "device: $BDF $(cfg DEVID)"
         echo "ko sha256: $ko_sha"; echo "insmod: ${EXTRA_ARGS[*]} $INSMOD_ARGS pci_target=$BDF"; echo "extra insmod: ${EXTRA_INSMOD:-none}"
         echo "gsp_rm: $TRIAL_REL"
+        [ "$OVERCLOCK" != 1 ] || echo "clock offset steps: $OC_STEPS"
         echo "reference driver: $(cfg REF_DRIVER)"
         echo "offline gate: $(cfg OFFLINE_GATE)"
         if [ "$TRIAL_FORM" != 580 ]; then
@@ -1281,6 +1329,11 @@ EOF
         else
             cuda_verdict="$cuda_verdict, round trip NOT confirmed"
         fi
+        if [ "$OVERCLOCK" = 1 ]; then
+            if [ "$passed" = 1 ]; then overclock_stage; else OC_OK=0; OC_VERDICT="clock offsets not run"; fi
+            [ "$OC_OK" = 1 ] || passed=0
+            cuda_verdict="$cuda_verdict; $OC_VERDICT"
+        fi
         [ "$fb_rc" -eq 0 ] || { passed=0; cuda_verdict="$cuda_verdict; FB probe rc $fb_rc"; }
         dmesg > "$RUN/dmesg-$TRIAL_FORM.txt" 2>&1
         grep -E 'ga10x: |nvidia_rs' "$RUN/dmesg-$TRIAL_FORM.txt" > "$RUN/r$TRIAL_FORM.txt"
@@ -1324,6 +1377,51 @@ EOF
     fi
     if [ "$VULKAN" = 1 ] && [ "$passed" = 1 ] && [ -z "$REQUIRED_FAILED" ]; then vulkan_stage "$stage"; fi
     finish "all steps ran${failed:+$failed)}" "$passed"
+}
+
+oc_set() { # oc_set STEP CORE MEMORY (from the host side: the namespace shows a /sys/module of its own)
+    # shellcheck disable=SC2016
+    step "$1" "$B_OC_SET" bash -c 'echo "$2" > "$1/gpc_clk_offset_mhz" && echo "$3" > "$1/mem_clk_offset_mhz"' \
+        _ /sys/module/nvidia_rs/parameters "$2" "$3"
+    gate "setting the clock offsets $2:$3"
+    [ "$STEP_RC" -eq 0 ] || finish "the clock offsets $2:$3 could not be set (rc $STEP_RC)"
+}
+oc_check() { # oc_check STEP CORE MEMORY
+    step "$1" "$B_OC" "${NS[@]}" "$PREP/venv-cu128/bin/python" -W ignore "$REPO/tools/clock_offset_check.py" \
+        --core "$2" --mem "$3" --reference "$RUN/reference/reference-clock-check.json"
+    gate "the check at clock offsets $2:$3"
+}
+# OVERCLOCK=1, once the parity suite passed. Sets OC_OK and OC_VERDICT.
+overclock_stage() {
+    local s i=1 good=0:0
+    OC_OK=0
+    step tensor "$B_TENSOR" "${NS[@]}" python3 "$REPO/tools/vm/tensor_fp32_bench.py"
+    gate "the tensor benchmark"
+    required "tensor benchmark"
+    oc_check oc0 0 0
+    if [ "$STEP_RC" -ne 0 ]; then
+        OC_VERDICT="results wrong or not checked before any clock offset (rc $STEP_RC)"
+        return
+    fi
+    for s in $OC_STEPS; do
+        oc_set "oc${i}_set" "${s%:*}" "${s#*:}"
+        oc_check "oc$i" "${s%:*}" "${s#*:}"
+        if [ "$STEP_RC" -ne 0 ]; then
+            OC_VERDICT="clock offsets $s failed (rc $STEP_RC), last good $good"
+            oc_set oc_reset 0 0
+            return
+        fi
+        good=$s; i=$((i + 1))
+    done
+    oc_set oc_reset 0 0
+    oc_check oc_final 0 0
+    OC_VERDICT="clock offsets good up to $good, back at 0:0 rc $STEP_RC"
+    [ "$STEP_RC" -eq 0 ] || return
+    OC_OK=1
+    step nvenc "$B_NVENC" "${NS[@]}" bash "$REPO/tools/nvenc_sessions.sh" "$NVENC_STREAMS" "$RUN/nvenc"
+    gate "the simultaneous encodes"
+    required "simultaneous encodes"
+    OC_VERDICT="$OC_VERDICT; $(grep '^nvenc: ' "$RUN/nvenc.out" | tail -n 1)"
 }
 
 # VULKAN=1: the modeset and DRM modules on the loaded core, then the offscreen test. Never returns on a failure.
@@ -1379,7 +1477,7 @@ report() {
         echo "--- ${r%.txt}; driver profile $(sed -n 's/^gsp_rm: //p' "$run/info.txt" 2>/dev/null) ($run/$r)"
         grep -E 'ga10x: (615|gmc|GSP-RM|RUSD|gsp|ucodes|booter|fwsec|WPR2|boot failed|unload|static info|heap|BAR1|GR0|runlists|events|internal control|kernel-side)|nvidia_rs: ga10x_gsp_rm' "$run/$r" | tail -n 80
     done
-    for f in first_open smi_L capture_cuda_basic parity perf1 vulkan; do
+    for f in first_open smi_L capture_cuda_basic parity perf1 vulkan tensor oc0 oc1 oc2 oc3 oc4 oc5 oc6 oc_final nvenc; do
         [ -f "$run/$f.out" ] && { echo "--- $f"; tail -c 2000 "$run/$f.out"; echo; }
     done
     local tarball
