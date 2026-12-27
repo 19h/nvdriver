@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """The Ada trial's clock offset stage and its result checker, without a GPU."""
+from contextlib import redirect_stdout
+import io
+import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools/ada_single_gpu_trial.sh"
@@ -32,7 +37,21 @@ gate() { case "$STEP_RC" in 124|137) finish "$1 timed out" ;; esac; }
 required() { [ "$STEP_RC" -eq 0 ] || echo "required $1" >> "$RUN/calls"; }
 finish() { echo "finish $1"; exit 9; }
 NS=(ns) PREP=/prep REPO=/repo BDF=0000:01:00.0
-B_TENSOR=1 B_OC_SET=1 B_OC=1 B_NVENC=1 NVENC_STREAMS=16
+B_TENSOR=1 B_OC_SET=1 B_OC=1 B_NVENC=1 NVENC_STREAMS=16 OC_ACTIVE=0 STEP_RC=0
+"""
+
+# for the script's own gate and finish; UNHEALTHY names the step after which the kernel is unhealthy
+FINISH_STUBS = r"""
+write_atomic() { :; }
+now() { echo 0; }
+dmesg() { :; }
+chown() { :; }
+health() {
+    echo health >> "$RUN/calls"
+    [ "$(grep '^step ' "$RUN/calls" | tail -n 1)" != "step ${UNHEALTHY:-}" ]
+}
+sysrq_reboot() { echo restart >> "$RUN/calls"; exit 7; }
+REQUIRED_FAILED="" OWNER=nobody SELF=self
 """
 
 
@@ -42,20 +61,27 @@ def functions(*names):
 
 
 class TrialStage(unittest.TestCase):
-    def shell(self, command, body, fail="", steps="60:0 120:0 120:500"):
+    def shell(self, command, body, fail="", steps="60:0 120:0 120:500", **env):
         with tempfile.TemporaryDirectory() as run:
             result = subprocess.run(
                 ["bash", "-c", STUBS + body + "\n" + command],
-                env={"PATH": "/usr/bin:/bin", "RUN": run, "FAIL": fail, "OC_STEPS": steps},
+                env={"PATH": "/usr/bin:/bin", "RUN": run, "FAIL": fail, "OC_STEPS": steps, **env},
                 capture_output=True, text=True, check=False, timeout=60)
-            calls = Path(run) / "calls"
+            calls, summary = Path(run) / "calls", Path(run) / "summary.txt"
+            self.summary = summary.read_text() if summary.exists() else ""
             return result, calls.read_text().splitlines() if calls.exists() else []
 
 
 class TestOverclockStage(TrialStage):
     def stage(self, **kwargs):
         return self.shell('overclock_stage; echo "$OC_OK $OC_VERDICT"',
-                          functions("oc_set", "oc_check", "overclock_stage"), **kwargs)
+                          functions("oc_write", "oc_read_zero", "oc_set", "oc_check", "overclock_stage"), **kwargs)
+
+    def stop(self, **kwargs):
+        """The stage with the script's own gate and finish."""
+        body = FINISH_STUBS + functions("gate", "finish", "oc_cleanup", "oc_write", "oc_read_zero", "oc_set",
+                                        "oc_check", "overclock_stage")
+        return self.shell('overclock_stage; finish "$OC_VERDICT"', body, **kwargs)
 
     def test_every_step_is_checked_and_the_offsets_go_back_to_zero(self):
         result, calls = self.stage()
@@ -70,8 +96,51 @@ class TestOverclockStage(TrialStage):
 
     def test_first_wrong_result_ends_the_series_at_zero_offsets(self):
         result, calls = self.stage(fail="oc2=1")
-        self.assertEqual(result.stdout.strip(), "0 clock offsets 120:0 failed (rc 1), last good 60:0")
-        self.assertEqual(calls[-3:], ["step oc2", "step oc_reset", "write 0 0"])
+        self.assertEqual(result.stdout.strip(), "0 clock offsets 120:0 failed (rc 1), last good 60:0; back at 0:0")
+        self.assertEqual(calls[-4:], ["step oc2", "step oc_reset", "write 0 0", "step oc_reset_read"])
+
+    def test_reset_that_does_not_reach_the_gpu_is_reported(self):
+        result, _ = self.stage(fail="oc2=1 oc_reset_read=3")
+        self.assertIn("120:0 failed (rc 1), last good 60:0; NOT back at 0:0 (rc 3)", result.stdout)
+
+    def test_stop_without_a_restart_takes_the_offsets_back(self):
+        for fail, tail, note in (
+            ("oc2=125", ["health", "step oc_cleanup_set", "write 0 0", "step oc_cleanup_read"], "offsets back at 0:0"),
+            ("oc2_set=1", ["health", "step oc_cleanup_set", "write 0 0", "step oc_cleanup_read"],
+             "offsets back at 0:0"),
+            # a timeout is a stop signal: nothing opens the GPU again
+            ("oc2=124", ["health", "step oc_cleanup_set", "write 0 0"], "MAY STILL BE RAISED"),
+            ("oc2=125 oc_cleanup_read=3", ["health", "step oc_cleanup_set", "write 0 0", "step oc_cleanup_read"],
+             "MAY STILL BE RAISED"),
+            ("oc2=125 oc_cleanup_set=1", ["health", "step oc_cleanup_set", "write 0 0"], "MAY STILL BE RAISED"),
+            ("oc2=1 oc_reset_read=3", ["health", "step oc_cleanup_set", "write 0 0", "step oc_cleanup_read"],
+             "offsets back at 0:0"),
+        ):
+            with self.subTest(fail=fail):
+                result, calls = self.stop(fail=fail, NO_REBOOT="1")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(calls[-len(tail):], tail)
+                self.assertIn(note, self.summary)
+
+    def test_unhealthy_kernel_is_left_alone(self):
+        _, calls = self.stop(NO_REBOOT="1", UNHEALTHY="oc2")
+        self.assertEqual(calls[-1], "health")
+        self.assertIn("MAY STILL BE RAISED until the restart (kernel unhealthy", self.summary)
+
+    def test_restart_and_a_finished_series_need_no_cleanup(self):
+        for fail, env, code in (("oc2=124", {}, 7), ("", {"NO_REBOOT": "1"}, 1), ("oc0=1", {"NO_REBOOT": "1"}, 1)):
+            with self.subTest(fail=fail, env=env):
+                result, calls = self.stop(fail=fail, **env)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn("step oc_cleanup_set", calls)
+
+    def test_time_limit_counts_every_step(self):
+        body = functions("worst_case_minutes") + """
+TRIAL_FORM=620 OVERCLOCK=1 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI=1 B_CUDA_BASIC=1 B_PARITY=1"""
+        got = [self.shell("worst_case_minutes", body, steps=steps)[0].stdout
+               for steps in ("60:0 120:0 120:500", "60:0\n120:0\n120:500", "60:0")]
+        self.assertEqual(got[0], got[1])
+        self.assertGreater(int(got[1]), int(got[2]))
 
     def test_nothing_is_raised_when_stock_clocks_already_fail(self):
         result, calls = self.stage(fail="oc0=1")
@@ -126,9 +195,69 @@ class TestClockOffsetCheck(unittest.TestCase):
     def test_digest_missing_from_the_reference_is_an_error(self):
         self.assertEqual(check.digest_errors({"a": "1", "b": "2", "c": "3"}, {"a": "1", "b": "x"}), ["b", "c"])
 
+    def main(self, *argv, offsets=None, matmul=lambda out: None, vram=lambda out: None):
+        nvml = types.SimpleNamespace(offsets=lambda: offsets or {"core": 0, "mem": 0}, sample=dict)
+        with mock.patch.dict(sys.modules, torch=types.ModuleType("torch")), \
+                mock.patch.object(check, "Nvml", lambda: nvml), \
+                mock.patch.object(check, "wait_for_offsets", lambda read, expected: read()), \
+                mock.patch.object(check, "check_matmul", lambda *args: matmul(args[-1])), \
+                mock.patch.object(check, "check_vram", lambda *args: vram(args[-1])), \
+                mock.patch.object(sys, "argv", ["check", "--core", "0", "--mem", "0", *argv]), \
+                redirect_stdout(io.StringIO()) as out:
+            status = check.main()
+        return status, json.loads(out.getvalue())
+
+    def test_wrong_data_survives_a_later_error(self):
+        def no_memory(out):
+            raise RuntimeError("out of memory")
+
+        def wrong_word_then_error(out):
+            out["wrong_words"] = 1
+            no_memory(out)
+
+        def wrong_product(out):
+            out.update(rounds=9, wrong_products={"float32": 1})
+
+        for matmul, vram, status in ((wrong_product, no_memory, check.WRONG_DATA),
+                                     (lambda out: None, wrong_word_then_error, check.WRONG_DATA),
+                                     (lambda out: None, no_memory, check.CANNOT_RUN)):
+            got, report = self.main(matmul=matmul, vram=vram)
+            self.assertEqual(got, status, report)
+            self.assertIn("out of memory", report["error"])
+            self.assertEqual(bool(report["wrong_data"]), status == check.WRONG_DATA)
+
+    def test_offsets_only_checks_nothing_else(self):
+        def not_called(out):
+            raise AssertionError("ran a check")
+
+        for offsets, status in (({"core": 0, "mem": 0}, check.OK), ({"core": 60, "mem": 0}, check.WRONG_OFFSETS)):
+            self.assertEqual(self.main("--offsets-only", offsets=offsets, matmul=not_called)[0], status)
+
+    def test_a_run_without_time_is_refused(self):
+        for seconds in ("0", "-1", "nan", "inf"):
+            with self.subTest(seconds=seconds), mock.patch("sys.stderr", io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                self.main(f"--seconds={seconds}")
+
     def test_summary_skips_values_nvml_does_not_give(self):
         got = check.summarize([{"core_mhz": 100, "power_w": None}, {"core_mhz": 300}, {"core_mhz": 200}])
         self.assertEqual((got["core_mhz"], got["power_w"]), (200, None))
+
+
+class TestNvencSessions(unittest.TestCase):
+    def test_stream_whose_decoder_failed_does_not_count(self):
+        with tempfile.TemporaryDirectory() as work:
+            ffmpeg = Path(work) / "ffmpeg"
+            # encodes to nothing; decodes to all 240 frames, then fails for stream 2
+            ffmpeg.write_text("""#!/bin/bash
+case "$*" in *framemd5*) echo '#header'; for i in {1..240}; do echo "0, $i"; done; [[ "$*" != */2.h264* ]] ;; esac
+""")
+            ffmpeg.chmod(0o755)
+            result = subprocess.run(["bash", str(ROOT / "tools/nvenc_sessions.sh"), "3", f"{work}/out"],
+                                    env={"PATH": f"{work}:/usr/bin:/bin"}, capture_output=True, text=True,
+                                    check=False, timeout=60)
+        self.assertEqual(result.stdout, "nvenc: 2 of 3 simultaneous encodes complete, 1 distinct output(s)\n",
+                         result.stderr)
 
 
 if __name__ == "__main__":

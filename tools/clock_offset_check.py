@@ -8,10 +8,11 @@ A memory offset that is too high can corrupt results without an Xid or a CUDA er
   2. vram: a different pattern per block over most of the free video memory, written, copied and read back.
   3. speed: device copy bandwidth and matmul rate, with the clocks, power and temperature NVML gives under load.
 The offsets are read through NVML before and after; --core and --mem say what they must be (NVML's units: a memory
-offset of 1000 is +500 MHz).
+offset of 1000 is +500 MHz). --offsets-only reads them and checks nothing else.
 
-Needs PyTorch and libnvidia-ml.so.1. Prints one JSON object.
-Exit status: 0 correct, 1 wrong data, 2 could not run, 3 the offsets are not the expected ones.
+Needs libnvidia-ml.so.1 and, without --offsets-only, PyTorch. Prints one JSON object.
+Exit status: 0 correct, 1 wrong data (also when a later check could not run), 2 could not run, 3 the offsets are not
+the expected ones.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 from pathlib import Path
 import statistics
 import sys
@@ -87,6 +89,26 @@ def digest_errors(got: dict, reference: dict) -> list:
     return [name for name, value in got.items() if reference.get(name) != value]
 
 
+def wrong_data(report: dict, reference: dict | None) -> list:
+    """What is wrong in the results a report has so far; a check that did not finish leaves what it found."""
+    matmul, vram = report.get("matmul", {}), report.get("vram", {})
+    problems = [f"{n} of {matmul['rounds']} {name} products differ from the first"
+                for name, n in matmul.get("wrong_products", {}).items() if n]
+    if reference is not None:
+        problems += [f"{name} product differs from the reference"
+                     for name in digest_errors(matmul.get("sha256", {}), reference)]
+    if vram.get("wrong_words"):
+        problems.append(f"{vram['wrong_words']} wrong words in video memory")
+    return problems
+
+
+def positive_seconds(text: str) -> float:
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"{text} is not a time above 0")
+    return value
+
+
 def tensor_sha256(tensor) -> str:
     host = tensor.cpu().contiguous()
     return hashlib.sha256(ctypes.string_at(host.data_ptr(), host.numel() * host.element_size())).hexdigest()
@@ -96,38 +118,42 @@ def flip_one_bit(torch, tensor) -> None:
     tensor.view(torch.uint8).view(-1)[12345] ^= 1
 
 
-def check_matmul(torch, seconds: float, inject: bool) -> dict:
+def same_bits(torch, x, y) -> bool:
+    """torch.equal compares values: it takes -0.0 for 0.0, and no NaN for itself."""
+    as_int = {2: torch.int16, 4: torch.int32}[x.element_size()]
+    return torch.equal(x.view(as_int), y.view(as_int))
+
+
+def check_matmul(torch, seconds: float, inject: bool, out: dict) -> None:
+    """Fills `out` as it goes, so that what it found survives an error."""
     generator = torch.Generator().manual_seed(4090)
     a = torch.randn((MATRIX, MATRIX), generator=generator)
     b = torch.randn((MATRIX, MATRIX), generator=generator)
-    inputs, first, digests = {}, {}, {}
+    inputs, first, spent = {}, {}, dict.fromkeys(DTYPES, 0.0)
+    out.update(rounds=0, wrong_products=dict.fromkeys(DTYPES, 0), sha256={})
     for name in DTYPES:
         dtype = getattr(torch, name)
         inputs[name] = (a.to(dtype).cuda(), b.to(dtype).cuda())
         first[name] = torch.mm(*inputs[name])
-        digests[name] = tensor_sha256(first[name])
+        out["sha256"][name] = tensor_sha256(first[name])
     if inject:
         flip_one_bit(torch, first["float32"])
-    wrong = dict.fromkeys(DTYPES, 0)
-    rounds = 0
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+    while out["rounds"] == 0 or time.monotonic() < deadline:
+        out["rounds"] += 1
         for name in DTYPES:
-            if not torch.equal(torch.mm(*inputs[name]), first[name]):
-                wrong[name] += 1
-        rounds += 1
-    tflops = {}
-    for name in DTYPES:
-        torch.cuda.synchronize()
-        start = time.perf_counter()
-        for _ in range(100):
-            torch.mm(*inputs[name])
-        torch.cuda.synchronize()
-        tflops[name] = round(100 * 2 * MATRIX ** 3 / (time.perf_counter() - start) / 1e12, 2)
-    return {"rounds": rounds, "wrong_products": wrong, "sha256": digests, "tflops": tflops}
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            product = torch.mm(*inputs[name])
+            torch.cuda.synchronize()
+            spent[name] += time.perf_counter() - start
+            if not same_bits(torch, product, first[name]):
+                out["wrong_products"][name] += 1
+    out["tflops"] = {name: round(out["rounds"] * 2 * MATRIX ** 3 / spent[name] / 1e12, 2) for name in DTYPES}
 
 
-def check_vram(torch, seconds: float, max_gib: float, inject: bool) -> dict:
+def check_vram(torch, seconds: float, max_gib: float, inject: bool, out: dict) -> None:
+    """Fills `out` as it goes, so that what it found survives an error."""
     torch.cuda.empty_cache()
     free, _ = torch.cuda.mem_get_info()
     # 5 blocks stay free: the counter, the pattern, its comparison, and room for other programs
@@ -143,11 +169,11 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool) -> dict:
         return pattern.bitwise_xor_((seed * 0x9E3779B1) & 0x7FFFFFFF)
 
     blocks = [torch.empty_like(index) for _ in range(count)]
-    wrong_words = passes = 0
+    out.update(gib=count / 2, passes=0, wrong_words=0)
     copy_bytes, copy_s = 0, 0.0
     deadline = time.monotonic() + seconds
-    while passes == 0 or time.monotonic() < deadline:
-        seeds = [passes * count + i for i in range(count)]
+    while out["passes"] == 0 or time.monotonic() < deadline:
+        seeds = [out["passes"] * count + i for i in range(count)]
         for block, seed in zip(blocks, seeds):
             block.copy_(expected(seed))
         torch.cuda.synchronize()
@@ -161,24 +187,26 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool) -> dict:
             copy_bytes += 3 * 2 * BLOCK_WORDS * 4
         torch.cuda.synchronize()
         copy_s += time.perf_counter() - start
-        if inject and passes == 0:
+        if inject and out["passes"] == 0:
             flip_one_bit(torch, blocks[-1])
         for block, seed in zip(blocks, seeds):
-            wrong_words += int(torch.count_nonzero(block != expected(seed)))
-        passes += 1
-    return {"gib": count / 2, "passes": passes, "wrong_words": wrong_words,
-            "copy_gbps": round(copy_bytes / copy_s / 1e9, 1)}
+            out["wrong_words"] += int(torch.count_nonzero(block != expected(seed)))
+        out["passes"] += 1
+    out["copy_gbps"] = round(copy_bytes / copy_s / 1e9, 1)
 
 
-def run(args) -> tuple[dict, int]:
-    import torch
-
+def run(args, report: dict) -> int:
+    """Fills `report`; the exit status."""
     nvml = Nvml()
     expected = {"core": args.core, "mem": args.mem}
-    report = {"offsets": wait_for_offsets(nvml.offsets, expected)}
+    report["offsets"] = wait_for_offsets(nvml.offsets, expected)
     if not offsets_match(report["offsets"], expected):
         report["error"] = f"expected offsets {expected}"
-        return report, WRONG_OFFSETS
+        return WRONG_OFFSETS
+    if args.offsets_only:
+        return OK
+    import torch
+
     reference = json.loads(args.reference.read_text())["matmul"]["sha256"] if args.reference else None
     samples, done = [], threading.Event()
 
@@ -189,24 +217,17 @@ def run(args) -> tuple[dict, int]:
     thread = threading.Thread(target=sampler, daemon=True)
     thread.start()
     try:
-        report["matmul"] = check_matmul(torch, args.seconds / 2, args.inject == "matmul")
+        check_matmul(torch, args.seconds / 2, args.inject == "matmul", report.setdefault("matmul", {}))
         report["under_load"] = summarize(samples)
-        report["vram"] = check_vram(torch, args.seconds / 2, args.vram_gib, args.inject == "vram")
+        check_vram(torch, args.seconds / 2, args.vram_gib, args.inject == "vram", report.setdefault("vram", {}))
     finally:
         done.set()
         thread.join()
+        report["wrong_data"] = wrong_data(report, reference)
     report["offsets_after"] = nvml.offsets()
-    problems = [f"{n} of {report['matmul']['rounds']} {name} products differ from the first"
-                for name, n in report["matmul"]["wrong_products"].items() if n]
-    if reference is not None:
-        problems += [f"{name} product differs from the reference"
-                     for name in digest_errors(report["matmul"]["sha256"], reference)]
-    if report["vram"]["wrong_words"]:
-        problems.append(f"{report['vram']['wrong_words']} wrong words in video memory")
-    report["wrong_data"] = problems
-    if problems:
-        return report, WRONG_DATA
-    return report, OK if offsets_match(report["offsets_after"], expected) else WRONG_OFFSETS
+    if report["wrong_data"]:
+        return WRONG_DATA
+    return OK if offsets_match(report["offsets_after"], expected) else WRONG_OFFSETS
 
 
 def main() -> int:
@@ -214,14 +235,18 @@ def main() -> int:
     parser.add_argument("--core", type=int, help="the core offset NVML must report")
     parser.add_argument("--mem", type=int, help="the memory offset NVML must report")
     parser.add_argument("--reference", type=Path, help="output of an earlier run at stock clocks")
-    parser.add_argument("--seconds", type=float, default=40, help="time for the two checks together (default: 40)")
+    parser.add_argument("--seconds", type=positive_seconds, default=40,
+                        help="time for the two checks together (default: 40)")
     parser.add_argument("--vram-gib", type=float, default=16, help="most video memory to check (default: 16)")
     parser.add_argument("--inject", choices=("matmul", "vram"), help="flip one bit first: the check must then fail")
+    parser.add_argument("--offsets-only", action="store_true", help="only read the offsets back")
     args = parser.parse_args()
+    report = {}
     try:
-        report, status = run(args)
+        status = run(args, report)
     except (ImportError, OSError, RuntimeError, KeyError, ValueError) as error:
-        report, status = {"error": f"{type(error).__name__}: {error}"}, CANNOT_RUN
+        report["error"] = f"{type(error).__name__}: {error}"
+        status = WRONG_DATA if report.get("wrong_data") else CANNOT_RUN
     report["passed"] = status == OK
     print(json.dumps(report))
     return status

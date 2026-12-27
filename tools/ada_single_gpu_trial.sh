@@ -188,6 +188,7 @@ B_TENSOR=60 B_OC_SET=30 B_OC=150 B_NVENC=150 NVENC_STREAMS=16
 VULKAN=${VULKAN:-0}
 OVERCLOCK=${OVERCLOCK:-0}
 OC_STEPS=${OC_STEPS:-60:0 120:0 120:500 120:1000}
+OC_ACTIVE=0   # 1 from the first raised clock offset until 0:0 was read back
 VULKAN_MODULES="nvidia_rs_modeset nvidia_rs_drm"
 VULKAN_LIBS="libGLX_nvidia libnvidia-glcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls libEGL_nvidia libnvidia-eglcore"
 # the system libraries the NVIDIA Vulkan ICD needs even without a display; a server install lacks some of them
@@ -499,7 +500,8 @@ vulkan_deps() { # vulkan_deps DIR
 worst_case_minutes() {
     if [ "$TRIAL_FORM" != 580 ]; then
         local perf_prof=0 oc=0 steps
-        read -r -a steps <<< "$OC_STEPS"
+        # shellcheck disable=SC2206 # split as oc_steps_valid and overclock_stage do
+        steps=($OC_STEPS)
         [ "$OVERCLOCK" != 1 ] || oc=$(( B_TENSOR + B_NVENC + 2 * 70 + (${#steps[@]} + 2) * (B_OC_SET + B_OC + 2 * 70) ))
         [ "${SKIP_PERF:-0}" = 1 ] || perf_prof=$(( PERF_RUNS * (B_PERF + 70) ))
         echo $(( (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY + 6 * 70 \
@@ -1054,6 +1056,11 @@ finish() { # finish REASON [PASSED]; never returns. PASSED=1 only when every ste
         set -- "$1 (required steps failed: $REQUIRED_FAILED)"
     fi
     trap - INT TERM
+    # a restart clears the clock offsets; without one they have to be taken back here
+    if [ "${NO_REBOOT:-0}" = 1 ] && [ "$OC_ACTIVE" = 1 ]; then
+        oc_cleanup
+        set -- "$1; $OC_CLEANUP"
+    fi
     write_atomic "$RUN/step" finish
     write_atomic "$RUN/deadline" "$(( $(now) + 180 ))"
     dmesg > "$RUN/dmesg-final.txt" 2>&1
@@ -1379,12 +1386,37 @@ EOF
     finish "all steps ran${failed:+$failed)}" "$passed"
 }
 
-oc_set() { # oc_set STEP CORE MEMORY (from the host side: the namespace shows a /sys/module of its own)
+oc_write() { # oc_write STEP CORE MEMORY (from the host side: the namespace shows a /sys/module of its own)
     # shellcheck disable=SC2016
     step "$1" "$B_OC_SET" bash -c 'echo "$2" > "$1/gpc_clk_offset_mhz" && echo "$3" > "$1/mem_clk_offset_mhz"' \
         _ /sys/module/nvidia_rs/parameters "$2" "$3"
+}
+oc_read_zero() { # oc_read_zero STEP: a successful write only queues the change, so NVML has to report 0:0
+    step "$1" "$B_OC_SET" "${NS[@]}" python3 "$REPO/tools/clock_offset_check.py" --offsets-only --core 0 --mem 0
+}
+oc_set() { # oc_set STEP CORE MEMORY
+    [ "$2:$3" = 0:0 ] || OC_ACTIVE=1
+    oc_write "$1" "$2" "$3"
     gate "setting the clock offsets $2:$3"
     [ "$STEP_RC" -eq 0 ] || finish "the clock offsets $2:$3 could not be set (rc $STEP_RC)"
+}
+# For finish, so it never calls gate. Sets OC_CLEANUP. An unhealthy kernel is left alone, and nothing opens the GPU
+# again after a step that timed out.
+oc_cleanup() {
+    local before=$STEP_RC
+    OC_ACTIVE=0
+    OC_CLEANUP="CLOCK OFFSETS MAY STILL BE RAISED until the restart"
+    if ! health; then
+        OC_CLEANUP="$OC_CLEANUP (kernel unhealthy, not touched)"
+    elif ! oc_write oc_cleanup_set 0 0; then
+        OC_CLEANUP="$OC_CLEANUP (writing 0:0 failed, rc $STEP_RC)"
+    elif [ "$before" -eq 124 ] || [ "$before" -eq 137 ]; then
+        OC_CLEANUP="$OC_CLEANUP (0:0 written, not read back after a timeout)"
+    elif ! oc_read_zero oc_cleanup_read; then
+        OC_CLEANUP="$OC_CLEANUP (0:0 written, but not read back, rc $STEP_RC)"
+    else
+        OC_CLEANUP="clock offsets back at 0:0"
+    fi
 }
 oc_check() { # oc_check STEP CORE MEMORY
     step "$1" "$B_OC" "${NS[@]}" "$PREP/venv-cu128/bin/python" -W ignore "$REPO/tools/clock_offset_check.py" \
@@ -1409,6 +1441,14 @@ overclock_stage() {
         if [ "$STEP_RC" -ne 0 ]; then
             OC_VERDICT="clock offsets $s failed (rc $STEP_RC), last good $good"
             oc_set oc_reset 0 0
+            oc_read_zero oc_reset_read
+            gate "reading the clock offsets back"
+            if [ "$STEP_RC" -eq 0 ]; then
+                OC_ACTIVE=0
+                OC_VERDICT="$OC_VERDICT; back at 0:0"
+            else
+                OC_VERDICT="$OC_VERDICT; NOT back at 0:0 (rc $STEP_RC)"
+            fi
             return
         fi
         good=$s; i=$((i + 1))
@@ -1417,6 +1457,7 @@ overclock_stage() {
     oc_check oc_final 0 0
     OC_VERDICT="clock offsets good up to $good, back at 0:0 rc $STEP_RC"
     [ "$STEP_RC" -eq 0 ] || return
+    OC_ACTIVE=0
     OC_OK=1
     step nvenc "$B_NVENC" "${NS[@]}" bash "$REPO/tools/nvenc_sessions.sh" "$NVENC_STREAMS" "$RUN/nvenc"
     gate "the simultaneous encodes"

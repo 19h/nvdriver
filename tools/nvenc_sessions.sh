@@ -4,7 +4,7 @@
 #   bash tools/nvenc_sessions.sh STREAMS OUTDIR
 # Prints one line, "nvenc: N of STREAMS simultaneous encodes complete, D distinct output(s)". Exit status: 0 when at
 # least one stream completed and the outputs are identical, 1 otherwise.
-set -u
+set -u -o pipefail
 streams=${1:?streams} out=${2:?output directory}
 seconds=8 rate=30
 mkdir -p "$out" || exit 1
@@ -18,9 +18,9 @@ ok=()
 for i in $(seq "$streams"); do
     wait "${pids[$((i - 1))]}" && ok+=("$i")
 done
-decode() { # decode STREAM: the MD5 of its decoded frames, when all of them are there
+decode() { # decode STREAM: the MD5 of its decoded frames, when the decoder succeeded and all of them are there
     timeout 60 ffmpeg -nostdin -hide_banner -loglevel error -i "$out/$1.h264" -f framemd5 - 2>> "$out/$1.err" \
-        | grep -v '^#' > "$out/$1.frames"
+        | grep -v '^#' > "$out/$1.frames" || return 1
     [ "$(wc -l < "$out/$1.frames")" -eq $((seconds * rate)) ] && md5sum < "$out/$1.frames"
 }
 for i in "${ok[@]}"; do decode "$i" > "$out/$i.md5" & done
