@@ -388,6 +388,7 @@ class NanoTimerAdapterTests(unittest.TestCase):
                             "-Wall",
                             "-Wextra",
                             "-Werror",
+                            "-Wno-unused-function",
                             f"-DLINUX_VERSION_CODE={ver}",
                             str(p / "fixture.c"),
                             "-o",

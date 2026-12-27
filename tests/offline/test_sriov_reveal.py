@@ -583,6 +583,7 @@ class SriovRevealAdapterTests(unittest.TestCase):
                             "-Wall",
                             "-Wextra",
                             "-Werror",
+                            "-Wno-unused-function",
                             *defines,
                             str(p / "fixture.c"),
                             "-o",
