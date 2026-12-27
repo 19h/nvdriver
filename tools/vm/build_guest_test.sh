@@ -5,8 +5,8 @@ OUT="$ROOT/target/vm-module"
 mkdir -p "$OUT"
 
 # Tools the caller chose go to Kbuild too, which ignores the environment's; the others stay the kernel's choice.
+KBUILD_CC=${CC:-}
 set --
-[ -z "${CC:-}" ] || set -- "$@" "CC=$CC"
 [ -z "${LD:-}" ] || set -- "$@" "LD=$LD"
 [ -z "${OBJCOPY:-}" ] || set -- "$@" "OBJCOPY=$OBJCOPY"
 CC=${CC:-gcc}
@@ -265,5 +265,11 @@ copy_if_changed "$OUT/Makefile.tmp.$$" "$OUT/Makefile"
 rm -f "$OUT/Makefile.tmp.$$"
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_BUILD/.config" 2>/dev/null; then export LLVM=1; fi
+# A clang chosen for the host programs rejects the GCC flags of a GCC-built kernel, which keeps its own compiler.
+if grep -q '^CONFIG_CC_IS_GCC=y$' "$KERNEL_BUILD/.config" 2>/dev/null \
+    && "${KBUILD_CC:-gcc}" --version 2>/dev/null | grep -q clang; then KBUILD_CC=; fi
+[ -z "$KBUILD_CC" ] || set -- "CC=$KBUILD_CC" "$@"
+# The mingw rule of utils.mk, which a shell script cannot include.
+case "${CROSS_COMPILE:-}" in *mingw*) unset CROSS_COMPILE ;; esac
 make -C "$KERNEL_BUILD" -j"$KBUILD_JOBS" M="$OUT" "$@" modules
 KERNEL_OUTPUT="$KERNEL_BUILD" RUSTC="$RUSTC" python3 "$ROOT/tools/vm/verify_rust_guest.py" --build-flags="$RUSTFLAGS"

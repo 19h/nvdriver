@@ -88,6 +88,21 @@ class KernelMakeFlagsTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("unsupported target stock ABI", proc.stderr)
 
+    def test_mingw_cross_prefix_from_the_environment_is_not_passed_on(self):
+        probe = self.root / "probe.mk"
+        probe.write_text(f"ROOT := {self.root}\ninclude $(ROOT)/utils.mk\n"
+                         'prefix:;@echo "[$$CROSS_COMPILE]"\n')
+        mingw, arm = "x86_64-w64-mingw32-", "aarch64-linux-gnu-"
+        for prefix, args, expected in ((mingw, (), ""), (arm, (), arm),
+                                       ("", (f"CROSS_COMPILE={mingw}",), mingw)):
+            with self.subTest(prefix=prefix, args=args):
+                proc = subprocess.run(
+                    ["make", "-s", "-f", str(probe), "prefix", *args], cwd=self.root,
+                    env=dict(self.env, CROSS_COMPILE=prefix), capture_output=True, text=True,
+                    check=False, timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertEqual((proc.returncode, proc.stdout.strip()), (0, f"[{expected}]"), proc.stderr)
+
     def test_executable_path_with_spaces(self):
         self.make(self.library, f"RUSTC={self.compiler}")
         before = self.compile_count()

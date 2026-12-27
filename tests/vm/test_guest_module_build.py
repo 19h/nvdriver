@@ -336,6 +336,39 @@ class GuestModuleBuildTests(unittest.TestCase):
                 # Without a choice of the caller's, the kernel tree picks its own tools.
                 self.assertEqual(passed, [f"{k}={v}" for k, v in selected.items()] if tools is selected else [])
 
+    def test_kbuild_gets_no_compiler_that_cannot_build_for_the_kernel(self):
+        mingw, arm = "x86_64-w64-mingw32-", "aarch64-linux-gnu-"
+        for built_by, version, prefix, compiler, passed_prefix in (
+            ("GCC", "clang version 21", mingw, [], ""),
+            ("GCC", "gcc 15", arm, ["CC=guest-cc"], arm),
+            ("CLANG", "clang version 21", arm, ["CC=guest-cc"], arm),
+        ):
+            with self.subTest(built_by=built_by, version=version, prefix=prefix), \
+                    tempfile.TemporaryDirectory() as work:
+                scratch = Path(work)
+                _, script, kernel, _ = self._setup_checkout(scratch, with_src=False)
+                (kernel / ".config").write_text(f"CONFIG_CC_IS_{built_by}=y\n", encoding="utf-8")
+                bin_dir = scratch / "bin"
+                bin_dir.mkdir()
+                for name in ("ld", "objcopy", "python3"):
+                    _write_noop_tool(bin_dir / name)
+                make_log = scratch / "make.log"
+                for name, body in (
+                    ("guest-cc", f'[ "$1" != --version ] || echo "{version}"\n'),
+                    ("make", f'if [ "$1" = --no-print-directory ]; then exec "{shutil.which("make")}" "$@"; fi\n'
+                             f'printf "%s\\n" "prefix=${{CROSS_COMPILE:-}}" "$@" > "{make_log}"\n'),
+                ):
+                    (bin_dir / name).write_text("#!/bin/sh\n" + body, encoding="utf-8")
+                    (bin_dir / name).chmod(0o755)
+                env = dict(os.environ, RUSTC="true", KERNEL_OUTPUT=str(kernel), CC="guest-cc",
+                           CROSS_COMPILE=prefix, PATH=f"{bin_dir}:{os.environ['PATH']}")
+                res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True,
+                                     timeout=SUBPROCESS_TIMEOUT)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                args = make_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual([arg for arg in args if arg.startswith("CC=")], compiler)
+                self.assertEqual(args[0], f"prefix={passed_prefix}")
+
     def test_incremental_receipts_skip_unchanged_and_invalidate_on_edits(self):
         with tempfile.TemporaryDirectory() as work:
             scratch = Path(work)
