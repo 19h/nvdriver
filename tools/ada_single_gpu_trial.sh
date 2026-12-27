@@ -757,6 +757,8 @@ prepare() {
         if [ "$VULKAN" = 1 ]; then
             for m in $VULKAN_MODULES; do echo "SHA256_$m=$(sha_of "$PREP/$m.ko")"; done
         fi
+        # only a check that passed gets here
+        [ "$OVERCLOCK" != 1 ] || echo "SHA256_reference_clock_check=$(sha_of "$PREP/reference-clock-check.json")"
         echo "GIT_REV=$(git -C "$REPO" describe --always --dirty --abbrev=12)"
         echo "PREPARED=$(date -Iseconds)"
         # the driver the reference results were recorded on: a run is compared only with its own release's
@@ -1012,6 +1014,8 @@ step() { # step NAME BUDGET_SECONDS CMD... (CMD must be a program, not a shell f
         return "$STEP_RC"
     fi
     log "== $name (budget ${budget}s)"
+    # an interrupt runs its trap before the status below is stored: until then the step counts as timed out
+    STEP_RC=124
     timeout -k 10 "$budget" "$@" > "$RUN/$name.out" 2>&1
     STEP_RC=$?
     dmesg > "$RUN/dmesg-after-$name.txt" 2>&1
@@ -1116,8 +1120,8 @@ run() {
     if [ "$OVERCLOCK" = 1 ]; then
         [ "$TRIAL_FORM" != 580 ] || die "OVERCLOCK=1 is for a driver profile (set GSP_RM to its release)"
         oc_steps_valid "$OC_STEPS" || die "OC_STEPS='$OC_STEPS' is not a list of CORE:MEMORY offsets up to 200:2000"
-        [ -f "$PREP/venv-cu128/.ok" ] && [ -s "$PREP/reference-clock-check.json" ] \
-            || die "the clock offset check is not prepared; rerun prepare with OVERCLOCK=1"
+        [ -f "$PREP/venv-cu128/.ok" ] || die "the clock offset check is not prepared; rerun prepare with OVERCLOCK=1"
+        oc_stage_reference "$stage"
     fi
     local krel ko_sha m tok list b f holders
     krel=$(cfg KREL); BDF=$(cfg BDF); ko_sha=$(cfg KO_SHA256)
@@ -1237,6 +1241,8 @@ EOF
     for f in $REF_FILES; do
         [ ! -f "$PREP/$f" ] || cp -p "$PREP/$f" "$RUN/reference/" || die_disarmed "cannot snapshot $PREP/$f into $RUN"
     done
+    [ "$OVERCLOCK" != 1 ] || cp "$stage/reference-clock-check.json" "$RUN/reference/" \
+        || die_disarmed "cannot copy the checked reference results into $RUN"
     command -v lspci > /dev/null && timeout -k 10 30 lspci -vv -s "$BDF" > "$RUN/lspci-before.txt" 2>&1
     dmesg > "$RUN/dmesg-before.txt" 2>&1
 
@@ -1386,6 +1392,12 @@ EOF
     finish "all steps ran${failed:+$failed)}" "$passed"
 }
 
+# The results every offset step is compared with, copied like the module and only as this preparation recorded them.
+oc_stage_reference() { # oc_stage_reference STAGEDIR
+    cp "$PREP/reference-clock-check.json" "$1/" \
+        && sha_ok "$1/reference-clock-check.json" "$(cfg SHA256_reference_clock_check)" \
+        || die "$PREP/reference-clock-check.json does not match the prepared config; rerun prepare with OVERCLOCK=1"
+}
 oc_write() { # oc_write STEP CORE MEMORY (from the host side: the namespace shows a /sys/module of its own)
     # shellcheck disable=SC2016
     step "$1" "$B_OC_SET" bash -c 'echo "$2" > "$1/gpc_clk_offset_mhz" && echo "$3" > "$1/mem_clk_offset_mhz"' \
@@ -1394,14 +1406,15 @@ oc_write() { # oc_write STEP CORE MEMORY (from the host side: the namespace show
 oc_read_zero() { # oc_read_zero STEP: a successful write only queues the change, so NVML has to report 0:0
     step "$1" "$B_OC_SET" "${NS[@]}" python3 "$REPO/tools/clock_offset_check.py" --offsets-only --core 0 --mem 0
 }
-oc_set() { # oc_set STEP CORE MEMORY
+oc_set() { # oc_set STEP CORE MEMORY [FOUND]: FOUND, what the series found so far, goes into the reason of a stop here
+    local found=${4:+$4; }
     [ "$2:$3" = 0:0 ] || OC_ACTIVE=1
     oc_write "$1" "$2" "$3"
-    gate "setting the clock offsets $2:$3"
-    [ "$STEP_RC" -eq 0 ] || finish "the clock offsets $2:$3 could not be set (rc $STEP_RC)"
+    gate "${found}setting the clock offsets $2:$3"
+    [ "$STEP_RC" -eq 0 ] || finish "${found}the clock offsets $2:$3 could not be set (rc $STEP_RC)"
 }
 # For finish, so it never calls gate. Sets OC_CLEANUP. An unhealthy kernel is left alone, and nothing opens the GPU
-# again after a step that timed out.
+# again after a step that timed out or was interrupted.
 oc_cleanup() {
     local before=$STEP_RC
     OC_ACTIVE=0
@@ -1411,7 +1424,9 @@ oc_cleanup() {
     elif ! oc_write oc_cleanup_set 0 0; then
         OC_CLEANUP="$OC_CLEANUP (writing 0:0 failed, rc $STEP_RC)"
     elif [ "$before" -eq 124 ] || [ "$before" -eq 137 ]; then
-        OC_CLEANUP="$OC_CLEANUP (0:0 written, not read back after a timeout)"
+        OC_CLEANUP="$OC_CLEANUP (0:0 written, not read back after a timeout or an interrupt)"
+    elif ! health; then
+        OC_CLEANUP="$OC_CLEANUP (0:0 written, not read back: kernel unhealthy)"
     elif ! oc_read_zero oc_cleanup_read; then
         OC_CLEANUP="$OC_CLEANUP (0:0 written, but not read back, rc $STEP_RC)"
     else
@@ -1440,9 +1455,9 @@ overclock_stage() {
         oc_check "oc$i" "${s%:*}" "${s#*:}"
         if [ "$STEP_RC" -ne 0 ]; then
             OC_VERDICT="clock offsets $s failed (rc $STEP_RC), last good $good"
-            oc_set oc_reset 0 0
+            oc_set oc_reset 0 0 "$OC_VERDICT"
             oc_read_zero oc_reset_read
-            gate "reading the clock offsets back"
+            gate "$OC_VERDICT; reading the clock offsets back"
             if [ "$STEP_RC" -eq 0 ]; then
                 OC_ACTIVE=0
                 OC_VERDICT="$OC_VERDICT; back at 0:0"
@@ -1453,7 +1468,7 @@ overclock_stage() {
         fi
         good=$s; i=$((i + 1))
     done
-    oc_set oc_reset 0 0
+    oc_set oc_reset 0 0 "clock offsets good up to $good"
     oc_check oc_final 0 0
     OC_VERDICT="clock offsets good up to $good, back at 0:0 rc $STEP_RC"
     [ "$STEP_RC" -eq 0 ] || return

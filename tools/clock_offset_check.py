@@ -89,6 +89,13 @@ def digest_errors(got: dict, reference: dict) -> list:
     return [name for name, value in got.items() if reference.get(name) != value]
 
 
+def reference_digests(report: dict) -> dict:
+    """The product digests of an earlier report, which has to have passed."""
+    if report.get("passed") is not True:
+        raise ValueError("the reference report did not pass")
+    return report["matmul"]["sha256"]
+
+
 def wrong_data(report: dict, reference: dict | None) -> list:
     """What is wrong in the results a report has so far; a check that did not finish leaves what it found."""
     matmul, vram = report.get("matmul", {}), report.get("vram", {})
@@ -207,7 +214,7 @@ def run(args, report: dict) -> int:
         return OK
     import torch
 
-    reference = json.loads(args.reference.read_text())["matmul"]["sha256"] if args.reference else None
+    reference = reference_digests(json.loads(args.reference.read_text())) if args.reference else None
     samples, done = [], threading.Event()
 
     def sampler():

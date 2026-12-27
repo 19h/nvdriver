@@ -104,17 +104,16 @@ class TestOverclockStage(TrialStage):
         self.assertIn("120:0 failed (rc 1), last good 60:0; NOT back at 0:0 (rc 3)", result.stdout)
 
     def test_stop_without_a_restart_takes_the_offsets_back(self):
+        written = ["health", "step oc_cleanup_set", "write 0 0"]
+        read = [*written, "health", "step oc_cleanup_read"]
         for fail, tail, note in (
-            ("oc2=125", ["health", "step oc_cleanup_set", "write 0 0", "step oc_cleanup_read"], "offsets back at 0:0"),
-            ("oc2_set=1", ["health", "step oc_cleanup_set", "write 0 0", "step oc_cleanup_read"],
-             "offsets back at 0:0"),
+            ("oc2=125", read, "offsets back at 0:0"),
+            ("oc2_set=1", read, "offsets back at 0:0"),
             # a timeout is a stop signal: nothing opens the GPU again
-            ("oc2=124", ["health", "step oc_cleanup_set", "write 0 0"], "MAY STILL BE RAISED"),
-            ("oc2=125 oc_cleanup_read=3", ["health", "step oc_cleanup_set", "write 0 0", "step oc_cleanup_read"],
-             "MAY STILL BE RAISED"),
-            ("oc2=125 oc_cleanup_set=1", ["health", "step oc_cleanup_set", "write 0 0"], "MAY STILL BE RAISED"),
-            ("oc2=1 oc_reset_read=3", ["health", "step oc_cleanup_set", "write 0 0", "step oc_cleanup_read"],
-             "offsets back at 0:0"),
+            ("oc2=124", written, "MAY STILL BE RAISED"),
+            ("oc2=125 oc_cleanup_read=3", read, "MAY STILL BE RAISED"),
+            ("oc2=125 oc_cleanup_set=1", written, "MAY STILL BE RAISED"),
+            ("oc2=1 oc_reset_read=3", read, "offsets back at 0:0"),
         ):
             with self.subTest(fail=fail):
                 result, calls = self.stop(fail=fail, NO_REBOOT="1")
@@ -126,6 +125,50 @@ class TestOverclockStage(TrialStage):
         _, calls = self.stop(NO_REBOOT="1", UNHEALTHY="oc2")
         self.assertEqual(calls[-1], "health")
         self.assertIn("MAY STILL BE RAISED until the restart (kernel unhealthy", self.summary)
+
+    def test_kernel_that_turns_unhealthy_in_the_cleanup_is_not_opened(self):
+        _, calls = self.stop(fail="oc2=125", NO_REBOOT="1", UNHEALTHY="oc_cleanup_set")
+        self.assertEqual(calls[-3:], ["step oc_cleanup_set", "write 0 0", "health"])
+        self.assertIn("MAY STILL BE RAISED until the restart (0:0 written, not read back: kernel unhealthy)",
+                      self.summary)
+
+    def test_interrupt_during_a_step_counts_as_a_timeout(self):
+        # the script's own step: the trap runs once the command ended, before its status is stored
+        body = FINISH_STUBS + "log() { :; }; sync() { :; }; stuck_pids() { :; }\n" + functions("step") + """
+trap 'echo "trap rc $STEP_RC"' INT
+step ok 5 true; echo "ok rc $STEP_RC"
+step slow 5 bash -c 'kill -INT "$1"' _ $$; echo "slow rc $STEP_RC"
+"""
+        result, _ = self.shell("", body)
+        self.assertEqual(result.stdout.split(), "ok rc 0 trap rc 124 slow rc 0".split(), result.stderr)
+
+    def test_failed_reset_keeps_what_the_series_found(self):
+        for fail, unhealthy, reason in (
+            ("oc2=1 oc_reset_read=124", "", "reading the clock offsets back timed out"),
+            ("oc2=1 oc_reset=1", "", "the clock offsets 0:0 could not be set (rc 1)"),
+            ("oc2=1 oc_reset=124", "", "setting the clock offsets 0:0 timed out"),
+            ("oc2=1", "oc_reset", "setting the clock offsets 0:0"),
+        ):
+            with self.subTest(fail=fail, unhealthy=unhealthy):
+                self.stop(fail=fail, NO_REBOOT="1", UNHEALTHY=unhealthy)
+                self.assertRegex(self.summary, "reason=.*" + re.escape(
+                    f"clock offsets 120:0 failed (rc 1), last good 60:0; {reason}"))
+        self.stop(fail="oc_reset=1", NO_REBOOT="1")
+        self.assertIn("reason=clock offsets good up to 120:500; the clock offsets 0:0 could not be set", self.summary)
+
+    def test_reference_of_another_preparation_is_refused(self):
+        body = functions("oc_stage_reference") + """
+die() { echo "die $1"; exit 1; }
+PREP=$RUN CONF=$RUN/config; mkdir "$RUN/stage"; echo '{"passed": true}' > "$PREP/reference-clock-check.json"
+""" + "\n".join(re.findall(r"(?m)^(?:sha_of|sha_ok|cfg)\(\) .*$", SCRIPT.read_text()))
+        record = 'echo "SHA256_reference_clock_check=$(sha_of "$PREP/reference-clock-check.json")" > "$CONF"; '
+        stage = 'oc_stage_reference "$RUN/stage"; cat "$RUN/stage/reference-clock-check.json"'
+        for change, code in (("", 0), ("echo {} > $PREP/reference-clock-check.json; ", 1), (": > $CONF; ", 1),
+                             ("rm $PREP/reference-clock-check.json; ", 1)):
+            with self.subTest(change=change):
+                result, _ = self.shell(record + change + stage, body)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertEqual("rerun prepare" in result.stdout, bool(code))
 
     def test_restart_and_a_finished_series_need_no_cleanup(self):
         for fail, env, code in (("oc2=124", {}, 7), ("", {"NO_REBOOT": "1"}, 1), ("oc0=1", {"NO_REBOOT": "1"}, 1)):
@@ -194,6 +237,12 @@ class TestClockOffsetCheck(unittest.TestCase):
 
     def test_digest_missing_from_the_reference_is_an_error(self):
         self.assertEqual(check.digest_errors({"a": "1", "b": "2", "c": "3"}, {"a": "1", "b": "x"}), ["b", "c"])
+
+    def test_reference_has_to_have_passed(self):
+        digests = {"float32": "1"}
+        self.assertEqual(check.reference_digests({"passed": True, "matmul": {"sha256": digests}}), digests)
+        for report in ({"passed": False, "matmul": {"sha256": digests}}, {"matmul": {"sha256": digests}}):
+            self.assertRaises(ValueError, check.reference_digests, report)
 
     def main(self, *argv, offsets=None, matmul=lambda out: None, vram=lambda out: None):
         nvml = types.SimpleNamespace(offsets=lambda: offsets or {"core": 0, "mem": 0}, sample=dict)
