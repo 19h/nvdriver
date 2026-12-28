@@ -162,6 +162,11 @@ pub const fn get_info_bytes(gmc_major: Option<u32>) -> Option<usize> {
     }
 }
 
+/// Only 620 has a selector. A zero byte selects the domain-group controls.
+pub fn uses_client_controls(info: &[u8]) -> bool {
+    info.len() != SIZE_620_CLK_CLIENT_DOMAINS_INFO || info[CLK_CLIENT_DOMAINS_RECORDS_580] != 0
+}
+
 /// Parses `0x2080_9029` (`GET_INFO`) in the layout of its size ([`get_info_bytes`]) and returns programmable
 /// GPCCLK/MCLK ranges.
 #[inline(never)]

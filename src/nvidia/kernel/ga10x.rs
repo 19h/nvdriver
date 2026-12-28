@@ -1660,7 +1660,14 @@ impl Ga10xGpu {
             co::CMD_CLK_DOMAINS_GET_INFO,
             &mut buf[..info_bytes],
         ) {
-            Ok((0, true)) => co::parse_prog_domains(&buf[..info_bytes]),
+            Ok((0, true)) => {
+                let info = &buf[..info_bytes];
+                if !co::uses_client_controls(info) {
+                    ga10x_gsp::free(raw);
+                    return true;
+                }
+                co::parse_prog_domains(info)
+            }
             _ => None,
         };
         let mut completed = false;
@@ -8891,6 +8898,16 @@ mod tests {
             fw::wr32(&mut control, 0, 0xff).unwrap();
             fw::wr32(&mut control, 4, 3).unwrap();
             if release == "620.73.04" {
+                let disabled = reply(0, co::CMD_CLK_DOMAINS_GET_INFO, &info);
+                crate::ga10x_gsp::with_test_gmc_status(&[(NVDM_TYPE_RM_RPC, &disabled)], |gsp| {
+                    with_test_control_gpu(0x0007_0a02, gsp, || {
+                        let g = get(0x0007_0a02).unwrap();
+                        assert!(g.apply_clock_offsets_locked(0xc1d0_0001, 0x2080_0001, 60, 500));
+                        assert!(!g.clk_gpc_tracker.is_owned() && !g.clk_mem_tracker.is_owned());
+                    });
+                    assert_eq!(crate::ga10x_gsp::test_gmc_command_head(gsp), 1);
+                });
+                nv_rs_core::rmapi::r620_translate::clk_client_domains_info_set_client_path(&mut info, true);
                 check_external_clock_set(Some(&info), &control);
             }
 
