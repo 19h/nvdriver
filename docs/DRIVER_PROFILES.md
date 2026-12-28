@@ -183,10 +183,10 @@ The initramfs builder tries `/usr/lib/modules/$(uname -r)/vmlinuz`, then
 If those paths are unavailable or unreadable, set `NV_RS_VMLINUZ` to a readable matching image.
 
 Only then a trial on the card: `bash tools/ada_single_gpu_trial.sh prepare` on the stock driver of the release, then
-`sudo env GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (one AD10x GPU; the script's header says what it does
+`sudo GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (one AD10x GPU; the script's header says what it does
 and needs before it touches the card). With the default `NO_REBOOT=0` the script restarts the machine through sysrq
 (sync, read-only remount, restart) when the trial finishes, and its watchdog does the same when the run overruns.
-For a run watched over SSH, use `sudo env NO_REBOOT=1 GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (after
+For a run watched over SSH, use `sudo NO_REBOOT=1 GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (after
 `sudo`, which does not pass the caller's environment on): neither the script nor its watchdog restarts the machine, and
 the operator restarts with `sudo bash tools/ada_single_gpu_trial.sh reboot`. `NO_REBOOT=1` covers those two restarts
 only: a kernel panic still restarts the host after 30 seconds, through the `panic=30` the script requires on the
@@ -242,7 +242,7 @@ when a step fails, the list stops there.
    output for `WARN: reference parity run failed`, and read `reference-parity.err` beside `reference-parity.json` in
    `~/nvdriver-baseline/nvrs-ada` (`$NVRS_BASE/nvrs-ada`). That reference is empty or partial and proves nothing; run
    `prepare` again once the cause is fixed. Then
-   `sudo env GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` in the test boot, and
+   `sudo GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` in the test boot, and
    `bash tools/ada_single_gpu_trial.sh report` after the next normal boot. `result=pass` in `summary.txt` only says
    every step completed. Compare the run's `parity.out` with `reference/reference-parity.json` (every check and
    digest) and write down each difference.

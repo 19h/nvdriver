@@ -65,8 +65,7 @@
 # are added (an existing file with different content is never overwritten).
 #
 # GSP_RM=<release> of a compiled-in driver profile (src/nvidia/src/profile/v<major>_<minor>_<patch>.rs, listed by
-# tools/desktop_release.sh), e.g. `sudo env GSP_RM=615.71.09 bash tools/ada_single_gpu_trial.sh run` (with
-# `env`: sudo-rs 0.2.1 ignores `sudo NAME=value` with only a warning, and the trial would run 580); a major alone
+# tools/desktop_release.sh), e.g. `sudo GSP_RM=615.71.09 bash tools/ada_single_gpu_trial.sh run`; a major alone
 # (GSP_RM=615) names its profile when exactly one of that major is compiled in. Boots that release's GSP-RM
 # instead (insmod ... ga10x_gsp_rm=<release> driver_version=<release>) from the files the installed driver of that
 # release put under /lib/firmware/nvidia/<release>/ (gsp_ga10x.bin, ucodes_ga10x.bin; nothing is installed or
@@ -734,9 +733,9 @@ starts with 'linux':
 
 boot with Ctrl-X, do not start X, log in on a text console and run ONE of:
 
-$([ "$VULKAN" != 1 ] || echo "  sudo env VULKAN=1 bash $SELF run       (580 run with the Vulkan test)")
+$([ "$VULKAN" != 1 ] || echo "  sudo VULKAN=1 bash $SELF run       (580 run with the Vulkan test)")
 $(for r in $(nv_rs_profile_releases); do
-    printf '  sudo env GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
+    printf '  sudo GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
 done)
   sudo bash $SELF run                (GSP-RM 580.178.04 with the 580 userspace prepared here)
 
@@ -1125,7 +1124,7 @@ $holders"
 
     cat <<EOF
 
-nvidia_rs trial of GSP-RM $TRIAL_REL on $BDF ($(cfg DEVID)), kernel $krel, module $PREP/nvidia_rs.ko as checked (copy: $KO; git $(cfg GIT_REV)).
+nvidia_rs trial on $BDF ($(cfg DEVID)), kernel $krel, module $PREP/nvidia_rs.ko as checked (copy: $KO; git $(cfg GIT_REV)).
 After you type YES the text console is switched off: the screen freezes or goes dark and stays so.
 All results go to $PREP/run-<time>/. At the end, or when a step hangs, the machine restarts by
 itself (sysrq: sync, read-only remount, restart). Worst case about $(worst_case_minutes) minutes; if nothing has

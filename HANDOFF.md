@@ -22,8 +22,7 @@ file is the current entry point; go to the history file for detail on any item.
   - The trial printed `result=fail` only for `fb_stats rc=2`: `FB_STATS_GET` (`0x2080132f`) returns `0xffff`, the known gap
     of `docs/FIELD-REPORT-rtx-4090-ad102-615-2.md`. The probe's other two queries answered.
 - **580.178.04 `[O]` (run-20261227-194818):** every step passed. Its reference was stock 620.73.04, so it is no
-  same-release comparison. It ran by accident: sudo-rs 0.2.1 ignores `sudo GSP_RM=...` with a warning. The instructions
-  now use `sudo env`, and the YES prompt names the release.
+  same-release comparison. It ran by accident: sudo-rs 0.2.1 ignores `sudo GSP_RM=...` with a warning.
 
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
