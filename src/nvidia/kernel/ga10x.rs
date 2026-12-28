@@ -8872,11 +8872,11 @@ mod tests {
                         );
                     });
                     let info_request = crate::ga10x_gsp::test_gmc_request(gsp, 0, AT);
-                    assert_eq!(fw::rd32(&info_request, RPC_HEADER_BYTES + 8), Some(co::CMD_CLK_DOMAINS_GET_INFO));
-                    assert_eq!(fw::rd32(&info_request, RPC_HEADER_BYTES + 16), Some(908));
+                    assert_eq!(fw::rd32(&info_request, RPC_HEADER_BYTES + 8), Ok(co::CMD_CLK_DOMAINS_GET_INFO));
+                    assert_eq!(fw::rd32(&info_request, RPC_HEADER_BYTES + 16), Ok(908));
                     let set = crate::ga10x_gsp::test_gmc_request(gsp, 1, AT + co::CONTROL_BYTES);
-                    assert_eq!(fw::rd32(&set, RPC_HEADER_BYTES + 8), Some(co::CMD_CLK_DOMAINS_SET_CONTROL));
-                    assert_eq!(fw::rd32(&set, AT + 0x10), Some(30_000));
+                    assert_eq!(fw::rd32(&set, RPC_HEADER_BYTES + 8), Ok(co::CMD_CLK_DOMAINS_SET_CONTROL));
+                    assert_eq!(fw::rd32(&set, AT + 0x10), Ok(30_000));
                     super::TEST_GPC_OFFSET.with(|offset| offset.set(0));
                 });
             }
