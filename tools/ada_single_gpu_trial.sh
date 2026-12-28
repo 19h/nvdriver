@@ -560,7 +560,10 @@ prepare() {
         command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"
     done
     mkdir -p "$PREP" || die "cannot create $PREP"
-    prepare_lock
+    if [ "$OVERCLOCK" = 1 ]; then
+        prepare_lock
+        oc_steps_valid "$OC_STEPS" || die "OC_STEPS='$OC_STEPS' is not a list of CORE:MEMORY offsets up to 200:2000"
+    fi
     # the config is what `run` trusts: none of an earlier prepare may stay valid for this one's module or references
     rm -f "$CONF"
 
@@ -786,7 +789,9 @@ boot with Ctrl-X, do not start X, log in on a text console and run ONE of:
 
 $([ "$VULKAN" != 1 ] || echo "  sudo VULKAN=1 bash $SELF run       (580 run with the Vulkan test)")
 $(for r in $(nv_rs_profile_releases); do
-    printf '  sudo GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
+    printf '  sudo '
+    if [ "$OVERCLOCK" = 1 ]; then printf 'OVERCLOCK=1 OC_STEPS=%q ' "$OC_STEPS"; fi
+    printf 'GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
 done)
   sudo bash $SELF run                (GSP-RM 580.178.04 with the 580 userspace prepared here)
 
@@ -1495,8 +1500,11 @@ overclock_stage() {
     done
     oc_set oc_reset 0 0 "clock offsets good up to $good"
     oc_check oc_final 0 0
+    if [ "$STEP_RC" -ne 0 ]; then
+        OC_VERDICT="clock offsets good up to $good, final check failed (rc $STEP_RC), reset unconfirmed"
+        return
+    fi
     OC_VERDICT="clock offsets good up to $good, back at 0:0 rc $STEP_RC"
-    [ "$STEP_RC" -eq 0 ] || return
     oc_clear
     OC_OK=1
     step nvenc "$B_NVENC" "${NS[@]}" bash "$REPO/tools/nvenc_sessions.sh" "$NVENC_STREAMS" "$RUN/nvenc"

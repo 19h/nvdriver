@@ -63,7 +63,7 @@ def functions(*names):
 class TrialStage(unittest.TestCase):
     def shell(self, command, body, fail="", steps="60:0 120:0 120:500", **env):
         with tempfile.TemporaryDirectory() as run:
-            if "overclock_stage() {" in body or "worst_case_minutes() {" in body:
+            if "overclock_stage() {" in body:
                 body += "\n" + functions("oc_clear", "oc_steps_valid") + '\noc_steps_valid "$OC_STEPS" || exit 1\n'
             result = subprocess.run(
                 ["bash", "-c", STUBS + body + "\n" + command],
@@ -205,9 +205,13 @@ PREP=$RUN CONF=$RUN/config; mkdir "$RUN/stage"; echo '{"passed": true}' > "$PREP
                 self.assertNotIn("step oc_cleanup_set", calls)
 
     def test_time_limit_counts_every_step(self):
-        body = functions("worst_case_minutes") + """
-TRIAL_FORM=620 OVERCLOCK=1 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI=1 B_CUDA_BASIC=1 B_PARITY=1"""
-        got = [self.shell("worst_case_minutes", body, steps=steps)[0].stdout
+        setup = functions("prepare").split('mkdir -p "$PREP"', 1)[1].split("# the config", 1)[0]
+        body = functions("worst_case_minutes", "prepare_lock", "oc_steps_valid") + """
+die() { echo "$1" >&2; exit 1; }
+PREP=$RUN
+""" + 'mkdir -p "$PREP"' + setup + """
+TRIAL_FORM=620 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI=1 B_CUDA_BASIC=1 B_PARITY=1"""
+        got = [self.shell("worst_case_minutes", body, steps=steps, OVERCLOCK="1")[0].stdout
                for steps in ("60:0 120:0 120:500", "60:0\n120:0\n120:500", "60:0")]
         self.assertEqual(got[0], got[1])
         self.assertGreater(int(got[1]), int(got[2]))
@@ -220,6 +224,12 @@ TRIAL_FORM=620 OVERCLOCK=1 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI
     def test_wrong_result_after_the_reset_fails(self):
         result, calls = self.stage(fail="oc_final=1")
         self.assertTrue(result.stdout.startswith("0 "), result.stdout)
+        self.assertNotIn("step nvenc", calls)
+
+    def test_final_offset_mismatch_leaves_reset_unconfirmed(self):
+        result, calls = self.stage(fail="oc_final=3")
+        self.assertIn("final check failed (rc 3), reset unconfirmed", result.stdout)
+        self.assertNotIn("back at 0:0", result.stdout)
         self.assertNotIn("step nvenc", calls)
 
     def test_timeout_stops_the_trial(self):
@@ -256,22 +266,27 @@ TRIAL_FORM=620 OVERCLOCK=1 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI
 
 
 class TestClockOffsetCheck(unittest.TestCase):
-    def test_persistent_index_fault(self):
+    def test_persistent_pattern_fault(self):
+        self.test_persistent_index_fault(pattern_fault=True)
+
+    def test_persistent_index_fault(self, pattern_fault=False):
         class Words(list):
             def copy_(self, other):
                 self[:] = other
 
             def bitwise_xor_(self, value):
                 self[:] = [word ^ value for word in self]
+                if pattern_fault and self is made[0]:
+                    self[0] |= 1
                 return self
 
         def arange(*args, **kwargs):
-            return Words([0, 0] if not made else [0, 1])
+            return Words([0, 0] if not made and not pattern_fault else [0, 1])
 
         made, out = [], {}
         def empty_like(index):
-            made.append(True)
-            return Words()
+            made.append(Words())
+            return made[-1]
 
         torch = types.SimpleNamespace(
             cuda=types.SimpleNamespace(empty_cache=lambda: None, mem_get_info=lambda: (64, 0),
@@ -318,6 +333,21 @@ class TestClockOffsetCheck(unittest.TestCase):
                 redirect_stdout(io.StringIO()) as out:
             status = check.main()
         return status, json.loads(out.getvalue())
+
+    def test_missing_offset_getter(self):
+        with mock.patch.object(check.ctypes, "CDLL", return_value=types.SimpleNamespace(
+                nvmlInit_v2=lambda: 0, nvmlDeviceGetHandleByIndex_v2=lambda *args: 0)):
+            with self.assertRaisesRegex(RuntimeError, "nvmlDeviceGetGpcClkVfOffset"):
+                check.Nvml().offsets()
+
+    def test_invalid_inputs_cannot_run(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "reference.json"
+            for report in ([], {"passed": True, "matmul": {"sha256": []}}):
+                path.write_text(json.dumps(report))
+                self.assertEqual(self.main("--reference", str(path))[0], check.CANNOT_RUN)
+        self.assertEqual(self.main("--vram-gib", "inf", vram=lambda out: int(float("inf")))[0],
+                         check.CANNOT_RUN)
 
     def test_wrong_data_survives_a_later_error(self):
         def no_memory(out):

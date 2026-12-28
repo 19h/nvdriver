@@ -35,6 +35,8 @@ BLOCK_WORDS = 128 * 1024 * 1024  # int32, 512 MiB
 OK, WRONG_DATA, CANNOT_RUN, WRONG_OFFSETS = 0, 1, 2, 3
 
 
+# Keep this standalone for the trial's offsets-only Python, which cannot depend on
+# vm/ga10x_core_parity.py and its parity suite dependencies.
 class Nvml:
     CLOCK_GRAPHICS, CLOCK_MEM, TEMPERATURE_GPU = 0, 2, 0
 
@@ -48,7 +50,12 @@ class Nvml:
 
     def _get(self, name: str, ctype, *args):
         value = ctype()
-        rc = getattr(self.lib, name)(self.device, *args, ctypes.byref(value))
+        getter = getattr(self.lib, name, None)
+        if getter is None:
+            if name in ("nvmlDeviceGetGpcClkVfOffset", "nvmlDeviceGetMemClkVfOffset"):
+                raise RuntimeError(f"NVML lacks {name}")
+            return None
+        rc = getter(self.device, *args, ctypes.byref(value))
         return value.value if rc == 0 else None
 
     def offsets(self) -> dict:
@@ -93,9 +100,12 @@ def digest_errors(got: dict, reference: dict) -> list:
 
 def reference_digests(report: dict) -> dict:
     """The product digests of an earlier report, which has to have passed."""
-    if report.get("passed") is not True:
+    if not isinstance(report, dict) or report.get("passed") is not True:
         raise ValueError("the reference report did not pass")
-    return report["matmul"]["sha256"]
+    matmul = report.get("matmul")
+    if not isinstance(matmul, dict) or not isinstance(matmul.get("sha256"), dict):
+        raise ValueError("invalid reference product digests")
+    return matmul["sha256"]
 
 
 def wrong_data(report: dict, reference: dict | None) -> list:
@@ -172,7 +182,7 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool, out: dict) -
     index = torch.arange(BLOCK_WORDS, dtype=torch.int32, device="cuda")
     pattern = torch.empty_like(index)
 
-    def expected(seed: int):
+    def expected(seed: int, pattern):
         # odd multiplier: every word of a block differs, and every block and pass differs
         torch.mul(index, 0x01000193 + 2 * seed, out=pattern)
         return pattern.bitwise_xor_((seed * 0x9E3779B1) & 0x7FFFFFFF)
@@ -184,7 +194,7 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool, out: dict) -
     while out["passes"] == 0 or time.monotonic() < deadline:
         seeds = [out["passes"] * count + i for i in range(count)]
         for block, seed in zip(blocks, seeds):
-            block.copy_(expected(seed))
+            block.copy_(expected(seed, pattern))
         torch.cuda.synchronize()
         start = time.perf_counter()
         # swap neighbours through the spare block, so each word is also read and written by a copy
@@ -198,11 +208,12 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool, out: dict) -
         copy_s += time.perf_counter() - start
         if inject and out["passes"] == 0:
             flip_one_bit(torch, blocks[-1])
-        for block, seed in zip(blocks, seeds):
-            out["wrong_words"] += int(torch.count_nonzero(block != expected(seed)))
-        # A persistent fault in the shared pattern source would match on both sides.
+        # Check the counter, then reuse its fresh allocation for expectations
+        # so a stuck bit in the write pattern cannot mask a bad copy.
         fresh = torch.arange(BLOCK_WORDS, dtype=torch.int32, device="cuda")
         out["wrong_words"] += int(torch.count_nonzero(index != fresh))
+        for block, seed in zip(blocks, seeds):
+            out["wrong_words"] += int(torch.count_nonzero(block != expected(seed, fresh)))
         del fresh
         out["passes"] += 1
     out["copy_gbps"] = round(copy_bytes / copy_s / 1e9, 1)
@@ -257,7 +268,7 @@ def main() -> int:
     report = {}
     try:
         status = run(args, report)
-    except (ImportError, OSError, RuntimeError, KeyError, ValueError) as error:
+    except (ImportError, OSError, RuntimeError, KeyError, ValueError, OverflowError, AttributeError) as error:
         report["error"] = f"{type(error).__name__}: {error}"
         status = WRONG_DATA if report.get("wrong_data") else CANNOT_RUN
     report["passed"] = status == OK
