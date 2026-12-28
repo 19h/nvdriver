@@ -179,9 +179,15 @@ cp "$PREP/reference-clock-check.json" "$RUN/reference/"; oc_snapshot_reference "
         self.assertEqual(content, "checked", result.stderr)
 
     def test_second_prepare_in_the_same_directory_is_refused(self):
-        body = functions("prepare_lock") + '\ndie() { echo "die $1"; exit 1; }\nPREP=$RUN\n'
-        result, _ = self.shell('prepare_lock; echo first; (exec 8>&-; prepare_lock; echo second)', body)
-        self.assertRegex(result.stdout, r"^first\ndie another prepare is running in ")
+        setup = functions("prepare").split('mkdir -p "$PREP"', 1)[1].split("# the config", 1)[0]
+        body = functions("prepare_lock", "oc_steps_valid") + """
+die() { echo "die $1"; exit 1; }
+PREP=$RUN
+prepare() {
+    mkdir -p "$PREP"""" + setup + "    echo prepared\n}\n"
+        for first, second in (("1", "0"), ("0", "1")):
+            result, _ = self.shell(f'OVERCLOCK={first} prepare; (exec 8>&-; OVERCLOCK={second} prepare)', body)
+            self.assertRegex(result.stdout, r"^prepared\ndie another prepare is running in ")
 
     def test_reference_of_another_preparation_is_refused(self):
         body = functions("oc_stage_reference") + """
@@ -269,19 +275,30 @@ class TestClockOffsetCheck(unittest.TestCase):
     def test_persistent_pattern_fault(self):
         self.test_persistent_index_fault(pattern_fault=True)
 
-    def test_persistent_index_fault(self, pattern_fault=False):
+    def test_shared_stuck_bit(self):
+        self.test_persistent_index_fault(shared=True)
+
+    def test_persistent_index_fault(self, pattern_fault=False, shared=False):
         class Words(list):
+            def cpu(self):
+                return self
+
+            def __ne__(self, other):
+                return sum(a != b for a, b in zip(self, other))
+
             def copy_(self, other):
                 self[:] = other
 
             def bitwise_xor_(self, value):
                 self[:] = [word ^ value for word in self]
+                if shared and self is made[0]:
+                    self[:] = [word | 1 for word in self]
                 if pattern_fault and self is made[0]:
                     self[0] |= 1
                 return self
 
         def arange(*args, **kwargs):
-            return Words([0, 0] if not made and not pattern_fault else [0, 1])
+            return Words([0, 0] if kwargs["device"] == "cuda" and not pattern_fault and not shared else [0, 1])
 
         made, out = [], {}
         def empty_like(index):
@@ -295,7 +312,7 @@ class TestClockOffsetCheck(unittest.TestCase):
             mul=lambda index, factor, out: out.copy_([word * factor for word in index]))
         with mock.patch.object(check, "BLOCK_WORDS", 2):
             check.check_vram(torch, 0, 1, False, out)
-        self.assertEqual(out["wrong_words"], 1)
+        self.assertEqual(out["wrong_words"], 2 if shared else 1)
 
     def test_waits_until_the_offsets_are_there(self):
         now = [0.0]
@@ -394,6 +411,7 @@ class TestNvencSessions(unittest.TestCase):
 case "$*" in
     *framemd5*) for i in {1..240}; do echo "0, $i"; done ;;
     */2.h264) exit 124 ;;
+    *) echo frame=1; echo frame=240 ;;
 esac
 """)
             ffmpeg.chmod(0o755)
@@ -406,12 +424,32 @@ esac
             self.assertEqual(result.returncode, 124, result.stderr)
             self.assertIn("1 of 2 simultaneous encodes complete, 1 distinct", result.stdout)
 
+    def test_late_encoder_does_not_count_as_simultaneous(self):
+        with tempfile.TemporaryDirectory() as work:
+            ffmpeg = Path(work) / "ffmpeg"
+            ffmpeg.write_text("""#!/bin/bash
+out=${!#}
+case "$*" in
+    *framemd5*) for i in {1..240}; do echo "0, $i"; done; exit 0 ;;
+    */2.h264) until [ -s "${out%/*}/1.interval" ]; do sleep 0.01; done ;;
+esac
+echo frame=1
+echo frame=240
+""")
+            ffmpeg.chmod(0o755)
+            result = subprocess.run(["bash", str(ROOT / "tools/nvenc_sessions.sh"), "2", f"{work}/out"],
+                                    env={"PATH": f"{work}:/usr/bin:/bin"}, capture_output=True, text=True,
+                                    check=False, timeout=60)
+        self.assertIn("1 of 2 simultaneous encodes complete, 1 distinct", result.stdout)
+
     def test_stream_whose_decoder_failed_does_not_count(self):
         with tempfile.TemporaryDirectory() as work:
             ffmpeg = Path(work) / "ffmpeg"
-            # encodes to nothing; decodes to all 240 frames, then fails for stream 2
             ffmpeg.write_text("""#!/bin/bash
-case "$*" in *framemd5*) echo '#header'; for i in {1..240}; do echo "0, $i"; done; [[ "$*" != */2.h264* ]] ;; esac
+case "$*" in
+    *framemd5*) echo '#header'; for i in {1..240}; do echo "0, $i"; done; [[ "$*" != */2.h264* ]] ;;
+    *) echo frame=1; sleep 1; echo frame=240 ;;
+esac
 """)
             ffmpeg.chmod(0o755)
             result = subprocess.run(["bash", str(ROOT / "tools/nvenc_sessions.sh"), "3", f"{work}/out"],

@@ -182,7 +182,7 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool, out: dict) -
     index = torch.arange(BLOCK_WORDS, dtype=torch.int32, device="cuda")
     pattern = torch.empty_like(index)
 
-    def expected(seed: int, pattern):
+    def expected(seed: int, index, pattern):
         # odd multiplier: every word of a block differs, and every block and pass differs
         torch.mul(index, 0x01000193 + 2 * seed, out=pattern)
         return pattern.bitwise_xor_((seed * 0x9E3779B1) & 0x7FFFFFFF)
@@ -194,7 +194,7 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool, out: dict) -
     while out["passes"] == 0 or time.monotonic() < deadline:
         seeds = [out["passes"] * count + i for i in range(count)]
         for block, seed in zip(blocks, seeds):
-            block.copy_(expected(seed, pattern))
+            block.copy_(expected(seed, index, pattern))
         torch.cuda.synchronize()
         start = time.perf_counter()
         # swap neighbours through the spare block, so each word is also read and written by a copy
@@ -208,13 +208,14 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool, out: dict) -
         copy_s += time.perf_counter() - start
         if inject and out["passes"] == 0:
             flip_one_bit(torch, blocks[-1])
-        # Check the counter, then reuse its fresh allocation for expectations
-        # so a stuck bit in the write pattern cannot mask a bad copy.
-        fresh = torch.arange(BLOCK_WORDS, dtype=torch.int32, device="cuda")
-        out["wrong_words"] += int(torch.count_nonzero(index != fresh))
+        # A shared stuck bit can corrupt both sides of a device comparison.
+        # Keep the independent counter and scratch space on the host.
+        if out["passes"] == 0:
+            fresh = torch.arange(BLOCK_WORDS, dtype=torch.int32, device="cpu")
+            scratch = torch.empty_like(fresh)
+        out["wrong_words"] += int(torch.count_nonzero(index.cpu() != fresh))
         for block, seed in zip(blocks, seeds):
-            out["wrong_words"] += int(torch.count_nonzero(block != expected(seed, fresh)))
-        del fresh
+            out["wrong_words"] += int(torch.count_nonzero(block.cpu() != expected(seed, fresh, scratch)))
         out["passes"] += 1
     out["copy_gbps"] = round(copy_bytes / copy_s / 1e9, 1)
 

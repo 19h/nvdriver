@@ -560,8 +560,8 @@ prepare() {
         command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"
     done
     mkdir -p "$PREP" || die "cannot create $PREP"
+    prepare_lock
     if [ "$OVERCLOCK" = 1 ]; then
-        prepare_lock
         oc_steps_valid "$OC_STEPS" || die "OC_STEPS='$OC_STEPS' is not a list of CORE:MEMORY offsets up to 200:2000"
     fi
     # the config is what `run` trusts: none of an earlier prepare may stay valid for this one's module or references
