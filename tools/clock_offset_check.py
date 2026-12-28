@@ -200,6 +200,10 @@ def check_vram(torch, seconds: float, max_gib: float, inject: bool, out: dict) -
             flip_one_bit(torch, blocks[-1])
         for block, seed in zip(blocks, seeds):
             out["wrong_words"] += int(torch.count_nonzero(block != expected(seed)))
+        # A persistent fault in the shared pattern source would match on both sides.
+        fresh = torch.arange(BLOCK_WORDS, dtype=torch.int32, device="cuda")
+        out["wrong_words"] += int(torch.count_nonzero(index != fresh))
+        del fresh
         out["passes"] += 1
     out["copy_gbps"] = round(copy_bytes / copy_s / 1e9, 1)
 

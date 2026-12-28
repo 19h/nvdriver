@@ -63,6 +63,8 @@ def functions(*names):
 class TrialStage(unittest.TestCase):
     def shell(self, command, body, fail="", steps="60:0 120:0 120:500", **env):
         with tempfile.TemporaryDirectory() as run:
+            if "overclock_stage() {" in body or "worst_case_minutes() {" in body:
+                body += "\n" + functions("oc_clear", "oc_steps_valid") + '\noc_steps_valid "$OC_STEPS" || exit 1\n'
             result = subprocess.run(
                 ["bash", "-c", STUBS + body + "\n" + command],
                 env={"PATH": "/usr/bin:/bin", "RUN": run, "FAIL": fail, "OC_STEPS": steps, **env},
@@ -229,6 +231,16 @@ TRIAL_FORM=620 OVERCLOCK=1 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI
         self.assertEqual(result.returncode, 9)
         self.assertIn("could not be set", result.stdout)
 
+    def test_wildcard_is_rejected_even_with_a_matching_file(self):
+        result, _ = self.shell('cd "$RUN"; touch 60:0; oc_steps_valid "$OC_STEPS"',
+                               functions("oc_steps_valid"), steps="*")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_watchdog_warning_until_zero_confirmed(self):
+        body = functions("oc_warning", "oc_set", "oc_write", "oc_clear")
+        result, _ = self.shell('oc_set oc1_set 60 0; oc_warning "$RUN"; oc_clear; oc_warning "$RUN"', body)
+        self.assertEqual(result.stdout.strip(), "CLOCK OFFSETS MAY STILL BE RAISED until the restart")
+
     def test_offsets_are_bounded(self):
         for steps, valid in (("60:0 120:0 120:500 120:1000", True), ("0:0", True), ("200:2000", True),
                              ("201:0", False), ("0:2001", False), ("1200:0", False), ("-50:0", False), ("60", False),
@@ -244,6 +256,32 @@ TRIAL_FORM=620 OVERCLOCK=1 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI
 
 
 class TestClockOffsetCheck(unittest.TestCase):
+    def test_persistent_index_fault(self):
+        class Words(list):
+            def copy_(self, other):
+                self[:] = other
+
+            def bitwise_xor_(self, value):
+                self[:] = [word ^ value for word in self]
+                return self
+
+        def arange(*args, **kwargs):
+            return Words([0, 0] if not made else [0, 1])
+
+        made, out = [], {}
+        def empty_like(index):
+            made.append(True)
+            return Words()
+
+        torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(empty_cache=lambda: None, mem_get_info=lambda: (64, 0),
+                                       synchronize=lambda: None),
+            int32=int, arange=arange, empty_like=empty_like, count_nonzero=int,
+            mul=lambda index, factor, out: out.copy_([word * factor for word in index]))
+        with mock.patch.object(check, "BLOCK_WORDS", 2):
+            check.check_vram(torch, 0, 1, False, out)
+        self.assertEqual(out["wrong_words"], 1)
+
     def test_waits_until_the_offsets_are_there(self):
         now = [0.0]
         reads = iter([{"core": 0, "mem": 0}, {"core": 60, "mem": 0}, {"core": 60, "mem": 500}])
@@ -319,6 +357,25 @@ class TestClockOffsetCheck(unittest.TestCase):
 
 
 class TestNvencSessions(unittest.TestCase):
+    def test_encoder_timeout_survives_partial_success(self):
+        with tempfile.TemporaryDirectory() as work:
+            ffmpeg = Path(work) / "ffmpeg"
+            ffmpeg.write_text("""#!/bin/bash
+case "$*" in
+    *framemd5*) for i in {1..240}; do echo "0, $i"; done ;;
+    */2.h264) exit 124 ;;
+esac
+""")
+            ffmpeg.chmod(0o755)
+            out = Path(work) / "out"
+            out.mkdir()
+            (out / "2.md5").write_text("stale\n")
+            result = subprocess.run(["bash", str(ROOT / "tools/nvenc_sessions.sh"), "2", str(out)],
+                                    env={"PATH": f"{work}:/usr/bin:/bin"}, capture_output=True, text=True,
+                                    check=False, timeout=60)
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertIn("1 of 2 simultaneous encodes complete, 1 distinct", result.stdout)
+
     def test_stream_whose_decoder_failed_does_not_count(self):
         with tempfile.TemporaryDirectory() as work:
             ffmpeg = Path(work) / "ffmpeg"
