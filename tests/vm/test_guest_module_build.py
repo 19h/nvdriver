@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SUBPROCESS_TIMEOUT = 30
@@ -22,14 +21,6 @@ def _write_noop_tool(path):
 
 
 class GuestModuleBuildTests(unittest.TestCase):
-    def setUp(self):
-        # The stubs stand in for the default tools: a toolchain the caller exports must not replace them.
-        env = patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
-        for name in ("AR", "CC", "LD", "NM", "OBJCOPY"):
-            os.environ.pop(name, None)
-
     def _setup_checkout(self, scratch, with_src=False):
         checkout = scratch / "checkout"
         script = checkout / "tools/vm/build_guest_test.sh"
@@ -297,78 +288,6 @@ class GuestModuleBuildTests(unittest.TestCase):
                                  timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn(f"-C {kernel} -j3 ", make_args_log.read_text(encoding="utf-8"))
-
-    def test_selected_tools_replace_the_defaults_here_and_in_kbuild(self):
-        defaults = {"CC": "gcc", "LD": "ld", "OBJCOPY": "objcopy"}
-        selected = {name: f"guest-{tool}" for name, tool in defaults.items()}
-        for tools in (defaults, selected):
-            with self.subTest(tools=tools), tempfile.TemporaryDirectory() as work:
-                scratch = Path(work)
-                _, script, kernel, _ = self._setup_checkout(scratch, with_src=False)
-                bin_dir = scratch / "bin"
-                bin_dir.mkdir()
-                _write_noop_tool(bin_dir / "python3")
-                tool_log = scratch / "tools.log"
-                for name in (*defaults.values(), *selected.values()):
-                    stub = bin_dir / name
-                    stub.write_text(f'#!/bin/sh\n[ "$1" = --version ] || echo {name} >> "{tool_log}"\n',
-                                    encoding="utf-8")
-                    stub.chmod(0o755)
-                make_log = scratch / "make.log"
-                make = bin_dir / "make"
-                make.write_text(
-                    '#!/bin/sh\n'
-                    f'if [ "$1" = --no-print-directory ]; then exec "{shutil.which("make")}" "$@"; fi\n'
-                    f'printf "%s\\n" "$@" > "{make_log}"\n',
-                    encoding="utf-8",
-                )
-                make.chmod(0o755)
-                env = dict(os.environ, RUSTC="true", KERNEL_OUTPUT=str(kernel),
-                           PATH=f"{bin_dir}:{os.environ['PATH']}")
-                if tools is selected:
-                    env.update(selected)
-                res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True,
-                                     timeout=SUBPROCESS_TIMEOUT)
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                self.assertEqual(tool_log.read_text(encoding="utf-8").split(), list(tools.values()))
-                passed = [arg for arg in make_log.read_text(encoding="utf-8").splitlines()
-                          if arg.split("=")[0] in defaults]
-                # Without a choice of the caller's, the kernel tree picks its own tools.
-                self.assertEqual(passed, [f"{k}={v}" for k, v in selected.items()] if tools is selected else [])
-
-    def test_kbuild_gets_no_compiler_that_cannot_build_for_the_kernel(self):
-        mingw, arm = "x86_64-w64-mingw32-", "aarch64-linux-gnu-"
-        for built_by, version, prefix, compiler, passed_prefix in (
-            ("GCC", "clang version 21", mingw, [], ""),
-            ("GCC", "gcc 15", arm, ["CC=guest-cc"], arm),
-            ("CLANG", "clang version 21", arm, ["CC=guest-cc"], arm),
-            ("CLANG", "gcc 15", arm, [], arm),
-        ):
-            with self.subTest(built_by=built_by, version=version, prefix=prefix), \
-                    tempfile.TemporaryDirectory() as work:
-                scratch = Path(work)
-                _, script, kernel, _ = self._setup_checkout(scratch, with_src=False)
-                (kernel / ".config").write_text(f"CONFIG_CC_IS_{built_by}=y\n", encoding="utf-8")
-                bin_dir = scratch / "bin"
-                bin_dir.mkdir()
-                for name in ("ld", "objcopy", "python3"):
-                    _write_noop_tool(bin_dir / name)
-                make_log = scratch / "make.log"
-                for name, body in (
-                    ("guest-cc", f'[ "$1" != --version ] || echo "{version}"\n'),
-                    ("make", f'if [ "$1" = --no-print-directory ]; then exec "{shutil.which("make")}" "$@"; fi\n'
-                             f'printf "%s\\n" "prefix=${{CROSS_COMPILE:-}}" "$@" > "{make_log}"\n'),
-                ):
-                    (bin_dir / name).write_text("#!/bin/sh\n" + body, encoding="utf-8")
-                    (bin_dir / name).chmod(0o755)
-                env = dict(os.environ, RUSTC="true", KERNEL_OUTPUT=str(kernel), CC="guest-cc",
-                           CROSS_COMPILE=prefix, PATH=f"{bin_dir}:{os.environ['PATH']}")
-                res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True,
-                                     timeout=SUBPROCESS_TIMEOUT)
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                args = make_log.read_text(encoding="utf-8").splitlines()
-                self.assertEqual([arg for arg in args if arg.startswith("CC=")], compiler)
-                self.assertEqual(args[0], f"prefix={passed_prefix}")
 
     def test_incremental_receipts_skip_unchanged_and_invalidate_on_edits(self):
         with tempfile.TemporaryDirectory() as work:

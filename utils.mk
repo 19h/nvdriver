@@ -13,13 +13,6 @@ ifneq ($(shell grep -q '^CONFIG_CC_IS_CLANG=y$$' $(call nv_rs_shell_quote,$(KERN
 export LLVM := 1
 endif
 endif
-# A shell set up for Windows cross-builds exports a mingw CROSS_COMPILE. Kbuild takes its compiler and
-# binutils from that prefix, and none of them can build a Linux module, so it is not passed on.
-ifeq ($(origin CROSS_COMPILE),environment)
-ifneq ($(findstring mingw,$(CROSS_COMPILE)),)
-unexport CROSS_COMPILE
-endif
-endif
 ifneq ($(LLVM),)
 # Kbuild accepts LLVM=/path/to/bin/ and LLVM=-<version> as well as LLVM=1.
 ifneq ($(filter %/ -%,$(LLVM)),)

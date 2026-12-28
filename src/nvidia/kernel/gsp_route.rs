@@ -2859,6 +2859,20 @@ fn class_list_v2(g: &mut Ga10xGpu, client: u32, object: u32, v2: &mut [u8]) -> R
     r
 }
 
+/// Complete the CPU-RM entries only after GSP-RM accepts the control and copies its parameters back.
+fn route_control_copyback(
+    g: &Ga10xGpu,
+    cmd: u32,
+    params: &mut [u8],
+    reply: Result<(u32, bool), (i32, bool)>,
+) -> Option<Result<bool, u32>> {
+    let result = fw::route_control_copyback(reply, params.len());
+    if result == Some(Ok(true)) {
+        answer_cpu_rm_entries(g, cmd, params);
+    }
+    result
+}
+
 /// GSP-RM's reply to `NV2080_CTRL_CMD_BUS_GET_INFO_V2` / `NV2080_CTRL_CMD_GPU_GET_INFO_V2` completed with the entries
 /// NVIDIA's kernel-side RM answers itself ([`cpu_rm_info`]: link capabilities, DMA flags, dma-buf capability), for
 /// either GSP-RM release. Every path that sends these controls (the controls themselves, their v1 forms and the R620
@@ -5275,7 +5289,7 @@ pub(crate) fn pre_for_file(
     if cmd == 0x0080_1812 && control_reply_may_mutate(r) {
         mark_default_vaspace_set(m_slot);
     }
-    let copied_back = match fw::route_control_copyback(r, params.len()) {
+    let copied_back = match route_control_copyback(g, cmd, params, r) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
             if control_reply_may_mutate(r) {
@@ -5421,7 +5435,6 @@ pub(crate) fn pre_for_file(
         if cmd == nv_rs_core::rmapi::ctrl_ext5::CMD_MC_0808 && m.class == 0x2080 && !g.gmc() {
             bios_sku_info_r620_on_580(|| node.negotiated_major(file_owner), params);
         }
-        answer_cpu_rm_entries(g, cmd, params);
         answer_cpu_rm_device_dma(node, m_slot, cmd, params);
         g.rm_ctrl_cache
             .note_answer(m.class, cmd, cache_key_before, 0, Some(params));
@@ -16041,6 +16054,39 @@ mod tests {
         assert_eq!(channel_host_page(0x11e00, 0x10000), Some((1, 0x1e00)));
         assert_eq!(channel_host_page(0, 0), None);
         assert_eq!(channel_host_page(0, 0x1800), None);
+    }
+
+    #[test]
+    fn gmc_gpu_info_uptime_requires_accepted_copyback() {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.gmc = true;
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let _clock = crate::ga10x_gsp::TestClockGuard::set(37_500_000_000);
+                let g = ga10x::get(1).expect("test gpu");
+                assert!(g.gmc());
+                assert_eq!(g.uptime_s(), 37);
+                let mut params = [0u8; 588];
+                wr(&mut params, 0, 1);
+                wr(&mut params, 4, 0x1c);
+                wr(&mut params, 8, 99);
+                let cmd = 0x2080_0102;
+                assert_eq!(
+                    route_control_copyback(g, cmd, &mut params, Ok((ST_NOT_SUPPORTED, false))),
+                    None
+                );
+                assert_eq!(rd(&params, 8), 99);
+                assert_eq!(
+                    route_control_copyback(g, cmd, &mut params, Ok((0, false))),
+                    Some(Err(ST_NOT_SUPPORTED))
+                );
+                assert_eq!(rd(&params, 8), 99);
+                assert_eq!(
+                    route_control_copyback(g, cmd, &mut params, Ok((0, true))),
+                    Some(Ok(true))
+                );
+                assert_eq!(rd(&params, 8), 37);
+            })
+        });
     }
 
     #[test]

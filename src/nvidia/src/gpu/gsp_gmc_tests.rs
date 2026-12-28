@@ -1057,8 +1057,8 @@ fn rtx4090_620_and_621_offline_boot_pipeline() {
     use crate::profile::{self, PROFILES};
     use crate::rmapi::{abi, server};
 
-    // Real 621.73.03 firmware image sizes (analysis/driver-profiles/621.73.03/sources.json)
-    const GSP_GA10X_621_BYTES: u64 = 18_294_936;
+    // Use the extracted 621.73.03 .fwimage for both profiles to isolate layout changes.
+    const FWIMAGE_BYTES: u64 = 0x0116_6000;
     const UCODES_GA10X_621_BYTES: u64 = 56_128_512;
     assert!(UCODES_GA10X_621_BYTES.div_ceil(RM_PAGE_SIZE) <= 512 * 512);
     assert!(UCODES_GA10X_621_BYTES.div_ceil(2 << 20) <= 48);
@@ -1069,8 +1069,8 @@ fn rtx4090_620_and_621_offline_boot_pipeline() {
         let family = GspFirmwareChipFamily::Ad10x;
         let mut l = fb_layout(24_576, 1).unwrap();
         l.place_wpr2(
-            0x6000,
-            GSP_GA10X_621_BYTES,
+            0x9000,
+            FWIMAGE_BYTES,
             &FwHeapSizeParams::for_fw_family(family),
             family.prescrubbed_heap_window(),
         )
@@ -1095,6 +1095,8 @@ fn rtx4090_620_and_621_offline_boot_pipeline() {
         assert!(l.nonwpr_addr < l.wpr2_addr, "{ver}");
         assert!(l.wpr2_addr < l.heap_addr, "{ver}");
         assert!(l.heap_addr + l.heap_size <= l.elf_addr, "{ver}");
+        assert_eq!(l.elf_size, FWIMAGE_BYTES, "{ver}");
+        assert_eq!(l.elf_addr, 0x5_fec9_0000, "{ver}");
         assert!(l.elf_addr + l.elf_size <= l.boot_addr, "{ver}");
         assert!(l.boot_addr + l.boot_size <= l.frts_addr, "{ver}");
         assert_eq!(
