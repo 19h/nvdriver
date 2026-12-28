@@ -8805,27 +8805,70 @@ mod tests {
         }
     }
 
+    use nv_rs_core::gpu::gsp_clk_offset as co;
+    use nv_rs_core::gpu::gsp_rpc::{NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
+
+    const H: usize = RM_CONTROL_HEADER_BYTES;
+    const AT: usize = RPC_HEADER_BYTES + H;
+    // GSP-RM's reply to the control request with sequence `seq`
+    fn reply(seq: u32, cmd: u32, params: &[u8]) -> std::vec::Vec<u8> {
+        let mut r = std::vec![0u8; AT + params.len()];
+        let len = r.len() as u32;
+        r[..32].copy_from_slice(&crate::ga10x_gsp::test_gmc_rpc_header(function::GSP_RM_CONTROL, seq));
+        fw::wr32(&mut r, 8, len).unwrap();
+        fw::wr32(&mut r, RPC_HEADER_BYTES + 8, cmd).unwrap();
+        fw::wr32(&mut r, RPC_HEADER_BYTES + 16, params.len() as u32).unwrap();
+        r[AT..].copy_from_slice(params);
+        r
+    }
+
+    // A pending sysfs target triggers slot discovery before the first userspace SET.
+    fn check_external_clock_set(info: Option<&[u8]>, control: &[u8]) {
+        let discovery = u32::from(info.is_some());
+        let mut replies = std::vec::Vec::new();
+        if let Some(info) = info {
+            replies.push(reply(0, co::CMD_CLK_DOMAINS_GET_INFO, info));
+        }
+        replies.push(reply(discovery, co::CMD_CLK_DOMAINS_SET_CONTROL, control));
+        let status: std::vec::Vec<_> = replies.iter().map(|r| (NVDM_TYPE_RM_RPC, &r[..])).collect();
+        crate::ga10x_gsp::with_test_gmc_status(&status, |gsp| {
+            with_test_control_gpu(0x0007_0a02, gsp, || {
+                let g = get(0x0007_0a02).unwrap();
+                g.mem.info.client = 0xc1d0_0001;
+                g.mem.info.subdevice = 0x2080_0001;
+                super::TEST_GPC_OFFSET.with(|offset| offset.set(60));
+                let mut params = control.to_vec();
+                fw::wr32(&mut params, 0x10, 30_000).unwrap();
+                let cmd = co::CMD_CLK_DOMAINS_SET_CONTROL;
+                let class = g.classify_external_clock_control(cmd, &params).unwrap();
+                assert_eq!(class.pre_targets.gpc_offset_mhz, 60);
+                if discovery != 0 {
+                    assert_eq!((g.clk_gpc_domain_slot, g.clk_mem_domain_slot), (1, 2));
+                }
+                assert_eq!(
+                    g.rm_control_with_copyback(0xc1d0_0001, 0x2080_0001, cmd, &mut params),
+                    Ok((0, true))
+                );
+            });
+            assert_eq!(crate::ga10x_gsp::test_gmc_command_head(gsp), discovery + 1);
+            if discovery != 0 {
+                let info_request = crate::ga10x_gsp::test_gmc_request(gsp, 0, AT);
+                assert_eq!(fw::rd32(&info_request, RPC_HEADER_BYTES + 8), Ok(co::CMD_CLK_DOMAINS_GET_INFO));
+                assert_eq!(fw::rd32(&info_request, RPC_HEADER_BYTES + 16), Ok(908));
+            }
+            let set = crate::ga10x_gsp::test_gmc_request(gsp, discovery, AT + co::CONTROL_BYTES);
+            assert_eq!(fw::rd32(&set, RPC_HEADER_BYTES + 8), Ok(co::CMD_CLK_DOMAINS_SET_CONTROL));
+            assert_eq!(fw::rd32(&set, AT + 0x10), Ok(30_000));
+            super::TEST_GPC_OFFSET.with(|offset| offset.set(0));
+        });
+    }
+
     /// A clock offset on a GMCAPI-release GSP-RM: the clock-domain info goes out in that release's size, its
     /// records are read where that release has them, and the offsets are sent. 620 moved the records by 4 bytes in a
     /// 908 B block; with 580's 904 B GSP-RM refuses the request and no offset is applied.
     #[test]
     fn clock_offsets_use_the_info_layout_of_the_gsp_rm_release() {
-        use nv_rs_core::gpu::gsp_clk_offset as co;
-        use nv_rs_core::gpu::gsp_rpc::{NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
         use nv_rs_core::profile;
-        const H: usize = RM_CONTROL_HEADER_BYTES;
-        const AT: usize = RPC_HEADER_BYTES + H;
-        // GSP-RM's reply to the control request with sequence `seq`
-        let reply = |seq: u32, cmd: u32, params: &[u8]| {
-            let mut r = std::vec![0u8; AT + params.len()];
-            let len = r.len() as u32;
-            r[..32].copy_from_slice(&crate::ga10x_gsp::test_gmc_rpc_header(function::GSP_RM_CONTROL, seq));
-            fw::wr32(&mut r, 8, len).unwrap();
-            fw::wr32(&mut r, RPC_HEADER_BYTES + 8, cmd).unwrap();
-            fw::wr32(&mut r, RPC_HEADER_BYTES + 16, params.len() as u32).unwrap();
-            r[AT..].copy_from_slice(params);
-            r
-        };
         for (release, info_bytes, records) in [("615.71.09", 904usize, 8usize), ("620.73.04", 908, 12)] {
             let index = profile::PROFILES.iter().position(|p| p.version == release).unwrap();
             profile::select(Some(index));
@@ -8848,37 +8891,7 @@ mod tests {
             fw::wr32(&mut control, 0, 0xff).unwrap();
             fw::wr32(&mut control, 4, 3).unwrap();
             if release == "620.73.04" {
-                // A pending sysfs target makes the first userspace SET discover the slots before forwarding.
-                let replies = [
-                    reply(0, co::CMD_CLK_DOMAINS_GET_INFO, &info),
-                    reply(1, co::CMD_CLK_DOMAINS_SET_CONTROL, &control),
-                ];
-                let status = replies.each_ref().map(|r| (NVDM_TYPE_RM_RPC, &r[..]));
-                crate::ga10x_gsp::with_test_gmc_status(&status, |gsp| {
-                    with_test_control_gpu(0x0007_0a02, gsp, || {
-                        let g = get(0x0007_0a02).unwrap();
-                        g.mem.info.client = 0xc1d0_0001;
-                        g.mem.info.subdevice = 0x2080_0001;
-                        super::TEST_GPC_OFFSET.with(|offset| offset.set(60));
-                        let mut params = control.clone();
-                        fw::wr32(&mut params, 0x10, 30_000).unwrap();
-                        let cmd = co::CMD_CLK_DOMAINS_SET_CONTROL;
-                        let class = g.classify_external_clock_control(cmd, &params).unwrap();
-                        assert_eq!(class.pre_targets.gpc_offset_mhz, 60);
-                        assert_eq!((g.clk_gpc_domain_slot, g.clk_mem_domain_slot), (1, 2));
-                        assert_eq!(
-                            g.rm_control_with_copyback(0xc1d0_0001, 0x2080_0001, cmd, &mut params),
-                            Ok((0, true))
-                        );
-                    });
-                    let info_request = crate::ga10x_gsp::test_gmc_request(gsp, 0, AT);
-                    assert_eq!(fw::rd32(&info_request, RPC_HEADER_BYTES + 8), Ok(co::CMD_CLK_DOMAINS_GET_INFO));
-                    assert_eq!(fw::rd32(&info_request, RPC_HEADER_BYTES + 16), Ok(908));
-                    let set = crate::ga10x_gsp::test_gmc_request(gsp, 1, AT + co::CONTROL_BYTES);
-                    assert_eq!(fw::rd32(&set, RPC_HEADER_BYTES + 8), Ok(co::CMD_CLK_DOMAINS_SET_CONTROL));
-                    assert_eq!(fw::rd32(&set, AT + 0x10), Ok(30_000));
-                    super::TEST_GPC_OFFSET.with(|offset| offset.set(0));
-                });
+                check_external_clock_set(Some(&info), &control);
             }
 
             let replies = [
@@ -8913,14 +8926,14 @@ mod tests {
         }
     }
 
-    /// A release whose info size is not known gets no clock control at all, and no retry.
+    /// An unknown info size skips sysfs offsets and discovery, but forwards the userspace SET.
     #[test]
     fn clock_offsets_are_not_sent_to_a_release_with_an_unknown_info_size() {
         use nv_rs_core::profile;
         let index = profile::PROFILES.iter().position(|p| p.major() == 621).unwrap();
+        profile::select(Some(index));
+        let _release = Release;
         crate::ga10x_gsp::with_test_gmc_status(&[], |gsp| {
-            profile::select(Some(index));
-            let _release = Release;
             assert_eq!(crate::ga10x_gsp::test_gmc_command_head(gsp), 0);
             with_test_control_gpu(0x0007_0a03, gsp, || {
                 let g = get(0x0007_0a03).unwrap();
@@ -8929,6 +8942,11 @@ mod tests {
             });
             assert_eq!(crate::ga10x_gsp::test_gmc_command_head(gsp), 0);
         });
+
+        let mut control = std::vec![0u8; co::CONTROL_BYTES];
+        fw::wr32(&mut control, 0, 0xff).unwrap();
+        fw::wr32(&mut control, 4, 3).unwrap();
+        check_external_clock_set(None, &control);
     }
 
     #[test]
