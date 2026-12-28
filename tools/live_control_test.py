@@ -359,7 +359,7 @@ def main():
         'module_sha256': mod_sha,
         # which build is loaded; its `version` file is the driver release it presents while /sys/module/nvidia links to it
         'loaded_module_srcversion': _read_optional_text(pathlib.Path('/sys/module/nvidia_rs/srcversion'), 'unknown'),
-        'presented_driver_version': _read_optional_text(pathlib.Path('/sys/module/nvidia_rs/version'), 'unknown'),
+        'presented_driver_version': _read_optional_text(pathlib.Path('/sys/module/nvidia_rs/version'), 'unknown') if stock.is_symlink() else 'unloaded',
         'original_nvidia_version': 'unloaded' if stock.is_symlink() else _read_optional_text(stock / 'version', 'unloaded'),
     }
     print(json.dumps(report, indent=2))
