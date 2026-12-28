@@ -1134,6 +1134,8 @@ pub(crate) struct Ga10xGsp {
     posted_spill_head: usize,
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
     pub gmc: bool,
+    #[cfg(test)]
+    pub(crate) test_gmc_reply: Option<fn(u32, &mut [u8]) -> usize>,
     /// `gsp_strict=1` (read once when the boot starts) on the GMCAPI path: failures stock RM only logs are fatal
     /// (an OOMRPT region that cannot be set up).
     strict: bool,
@@ -4013,6 +4015,10 @@ impl Ga10xGsp {
         }
         let tx_len = tx_len.min(buf.len());
         let r = if self.gmc {
+            #[cfg(test)]
+            if let Some(reply) = self.test_gmc_reply {
+                return Ok((0, reply(function, &mut buf[..tx_len])));
+            }
             self.rpc_gmc(function, buf, tx_len)
         } else if tx_len > fw::max_rpc_payload(RPC_ABI) {
             self.rpc_large(function, buf, tx_len)

@@ -16464,35 +16464,67 @@ mod tests {
 
     #[test]
     fn gmc_gpu_info_uptime_requires_accepted_copyback() {
-        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-            gsp.gmc = true;
-            ga10x::with_test_control_gpu(1, gsp, || {
-                let _clock = crate::ga10x_gsp::TestClockGuard::set(37_500_000_000);
-                let g = ga10x::get(1).expect("test gpu");
-                assert!(g.gmc());
-                assert_eq!(g.uptime_s(), 37);
-                let mut params = [0u8; 588];
-                wr(&mut params, 0, 1);
-                wr(&mut params, 4, 0x1c);
-                wr(&mut params, 8, 99);
-                let cmd = 0x2080_0102;
-                assert_eq!(
-                    route_control_copyback(g, cmd, &mut params, Ok((ST_NOT_SUPPORTED, false))),
-                    None
-                );
-                assert_eq!(rd(&params, 8), 99);
-                assert_eq!(
-                    route_control_copyback(g, cmd, &mut params, Ok((0, false))),
-                    Some(Err(ST_NOT_SUPPORTED))
-                );
-                assert_eq!(rd(&params, 8), 99);
-                assert_eq!(
-                    route_control_copyback(g, cmd, &mut params, Ok((0, true))),
-                    Some(Ok(true))
-                );
-                assert_eq!(rd(&params, 8), 37);
-            })
-        });
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::profile;
+
+        const CMD: u32 = 0x2080_0102;
+        fn reply(function: u32, request: &mut [u8]) -> usize {
+            assert_eq!(function, fw::function::GSP_RM_CONTROL);
+            assert_eq!(rd(request, 8), CMD);
+            assert_eq!(rd(request, H + 4), 0x1c);
+            let (status, size) = match rd(request, H + 8) {
+                99 => (0, 588),
+                98 => (0, 12),
+                97 => (ST_NOT_SUPPORTED, 588),
+                _ => panic!("unexpected request"),
+            };
+            let mut data = [0u8; 588];
+            wr(&mut data, 0, 1);
+            wr(&mut data, 4, 0x1c);
+            wr(&mut data, 8, 55);
+            let response = control_reply(CMD, status, &data[..size]);
+            request[..response.len()].copy_from_slice(&response);
+            response.len()
+        }
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                profile::set_thread_override(None);
+            }
+        }
+        let _reset = Reset;
+        let (gpu, owner, client, subdev) = (0x0007_0a07, 0x7797, 0xc1e0_0f08, 0x2080_0f08);
+        for release in [&profile::v620_73_04::PROFILE, &profile::v621_73_03::PROFILE] {
+            profile::set_thread_override(Some(Some(release)));
+            crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                gsp.gmc = true;
+                gsp.test_gmc_reply = Some(reply);
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let _clock = crate::ga10x_gsp::TestClockGuard::set(37_500_000_000);
+                    for (object, parent, class) in [(client, 0, CLASS_ROOT), (subdev, client, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, object, parent, class, ..EMPTY }));
+                    }
+                    let mut node = Node::new();
+                    for (input, handled, status, value) in [
+                        (99, Some(0), 0, 37),
+                        (98, Some(0), ST_INVALID_STATE, 98),
+                        (97, None, 0, 97),
+                    ] {
+                        let mut params = [0u8; 588];
+                        wr(&mut params, 0, 1);
+                        wr(&mut params, 4, 0x1c);
+                        wr(&mut params, 8, input);
+                        assert_eq!(
+                            control_through_pre(&mut node, (client, owner), subdev, CMD, &mut params, &mut []),
+                            (handled, status)
+                        );
+                        assert_eq!(rd(&params, 8), value);
+                    }
+                    drop_client(gpu, client);
+                });
+            });
+        }
     }
 
     #[test]

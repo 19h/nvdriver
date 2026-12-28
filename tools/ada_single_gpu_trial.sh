@@ -70,8 +70,7 @@
 # (GSP_RM=615) names its profile when exactly one of that major is compiled in. Boots that release's GSP-RM
 # instead (insmod ... ga10x_gsp_rm=<release> driver_version=<release>) from the files the installed driver of that
 # release put under /lib/firmware/nvidia/<release>/ (gsp_ga10x.bin, ucodes_ga10x.bin; nothing is installed or
-# changed there; the AD102 boot ucode files above are the 580 ones, and docs/OFFLINE_TESTING.md compares
-# them with 621.73.03's). nvidia_rs boots GSP-RM, sends GMCAPI
+# changed there; the AD102 boot ucode files above are the 580 ones). nvidia_rs boots GSP-RM, sends GMCAPI
 # GSP_INIT, sets up the kernel-side RM over the profile's RPCs (heap, BAR1 window, GR buffers, device info, events)
 # and keeps the GPU up, presenting the profile's RM API (control tables decoded from that release's
 # nv-kernel.o_binary, its driver version). The steps are nvidia-smi (first open, recorded), nvidia-smi -L and

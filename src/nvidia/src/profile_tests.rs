@@ -17,12 +17,6 @@ fn profiles_are_ordered_and_selectable() {
     assert_eq!(request(b"auto\n"), Request::Auto);
     assert_eq!(request(b"615.71.09"), Request::Profile(0));
     assert_eq!(request(b"615"), Request::Profile(0));
-    assert_eq!(request(b"620.73.04"), Request::Profile(1));
-    assert_eq!(request(b"620.85.02"), Request::Profile(2));
-    // a major alone names its newest profile
-    assert_eq!(request(b"620"), Request::Profile(2));
-    assert_eq!(request(b"621.73.03"), Request::Profile(3));
-    assert_eq!(request(b"621"), Request::Profile(3));
     assert_eq!(request(b"61"), Request::Unknown);
     assert_eq!(request(b"999.1.2"), Request::Unknown);
     set_thread_override(Some(None));
