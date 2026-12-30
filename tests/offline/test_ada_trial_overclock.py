@@ -184,7 +184,7 @@ cp "$PREP/reference-clock-check.json" "$RUN/reference/"; oc_snapshot_reference "
 die() { echo "die $1"; exit 1; }
 PREP=$RUN
 prepare() {
-    mkdir -p "$PREP"""" + setup + "    echo prepared\n}\n"
+    mkdir -p \"$PREP\""" + setup + "    echo prepared\n}\n"
         for first, second in (("1", "0"), ("0", "1")):
             result, _ = self.shell(f'OVERCLOCK={first} prepare; (exec 8>&-; OVERCLOCK={second} prepare)', body)
             self.assertRegex(result.stdout, r"^prepared\ndie another prepare is running in ")
