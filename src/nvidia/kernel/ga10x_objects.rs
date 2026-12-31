@@ -2483,7 +2483,7 @@ const GR_SCRUBBER: GrHandles = GrHandles {
 /// `held` records possible firmware use. Only a failed client free leaves a held attempt in g.golden_held.
 #[derive(Clone, Copy)]
 pub(crate) struct GoldenTemps {
-    held: bool,
+    pub(crate) held: bool,
     chid: u32,
     pages: [(u64, u64); 4],
     mthd: u64,
@@ -2808,9 +2808,10 @@ fn internal_gr_channel_run(
         return fail(g, b"golden: VA space directories (status)\0", st);
     }
     // the buffers at their VAs, 4 KiB pages in the space's tables
+    let include_fecs = g.golden_promotes_fecs_event();
     let zero_fb = g.is_zero_fb();
     for i in 0..9 {
-        if gva[i] == 0 {
+        if gva[i] == 0 || (GID[i] == 9 && !include_fecs) {
             continue;
         }
         let id = GID[i];
@@ -2872,9 +2873,10 @@ fn internal_gr_channel_run(
         fw::wr32(p, 0x00, 1).map_err(e)?;
         fw::wr32(p, 0x0c, h.client).map_err(e)?;
         fw::wr32(p, 0x10, h.chan).map_err(e)?;
-        let mut n = 0usize;
+        let (mut n, mut promoted_fecs) = (0usize, false);
         for i in 0..9 {
             let id = GID[i];
+            if id == 9 && !include_fecs { continue; }
             let (pa, sz) = match id {
                 0 => (main, ctx[0]),
                 2 => (patch, ctx[2]),
@@ -2896,10 +2898,12 @@ fn internal_gr_channel_run(
             fw::wr64(p, o + 0x08, gva[i]).map_err(e)?;
             fw::wr16(p, o + 0x1c, id).map_err(e)?;
             fw::wr8(p, o + 0x1f, u8::from(gva[i] == 0)).map_err(e)?;
+            promoted_fecs |= id == 9;
             n += 1;
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
-        let st = g.rm_control(h.client, GOLD_SUBDEV, 0x2080_012b, p)?;
+        let reply = g.rm_control_staged(h.client, GOLD_SUBDEV, 0x2080_012b, p);
+        let st = finish_golden_promote_fecs(g, promoted_fecs, reply)?;
         ga10x_gsp::note(
             g.pci,
             b"golden: promote (buffers, status)\0",
@@ -2926,6 +2930,27 @@ fn internal_gr_channel_run(
         return fail(g, b"golden: 3D class (status)\0", st);
     }
     Ok(())
+}
+
+fn finish_golden_promote_fecs(
+    g: &mut Ga10xGpu,
+    promoted_fecs: bool,
+    reply: Result<u32, (i32, bool)>,
+) -> Result<u32, i32> {
+    match reply {
+        Ok(st) => {
+            if promoted_fecs && (st == 0 || st == nv_rs_core::rmapi::status::TIMEOUT.0) {
+                g.golden_fecs_promoted = true;
+            }
+            Ok(st)
+        }
+        Err((err, published)) => {
+            if promoted_fecs && published {
+                g.golden_fecs_promoted = true;
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Maps `[0..size)` of physical memory at `pa` into `root` at `va` in 4 KiB pages with explicit
@@ -6648,6 +6673,85 @@ pub(crate) mod tests {
         assert_eq!(res, Ok(()));
         assert!(!held_after);
         assert!(!chid_used_after);
+    }
+
+    #[test]
+    fn golden_capture_records_fecs_event_promotion_and_blocks_vgpu_host() {
+        use crate::gsp_bringup::vf_session::{VfReservation, VF_RESERVATION_OWNED};
+        use nv_rs_core::gpu::{
+            gsp_rpc::{RM_ALLOC_HEADER_BYTES as AH, RM_CONTROL_HEADER_BYTES as CH},
+            sriov_vgpu::Gfid,
+        };
+        static RES: VfReservation = VfReservation::new_for_test(VF_RESERVATION_OWNED);
+        unsafe extern "C" { fn fixture_gsp_regs(on: bool); }
+        struct RegsOff;
+        impl Drop for RegsOff {
+            fn drop(&mut self) {
+                // SAFETY: resets single-threaded kernel-unit register fixture on exit/unwind.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+        // SAFETY: enables single-threaded register fixture for PRAMIN/TLB writes; reset by `_guard`.
+        unsafe { fixture_gsp_regs(true) };
+        let _guard = RegsOff;
+        let (alloc, ctrl_ok) = ([0u8; AH + 0x180], [0u8; CH + 0x230]);
+        let mut ctrl_to = ctrl_ok;
+        fw::wr32(&mut ctrl_to, 12, nv_rs_core::rmapi::status::TIMEOUT.0).unwrap();
+        let mut ctrl_rej = ctrl_ok;
+        fw::wr32(&mut ctrl_rej, 12, ST_INVALID_ARGUMENT).unwrap();
+
+        let run_case = |vf_res: bool, promote: Option<&[u8]>, gpu_id: u32| {
+            let mut replies = vec![
+                (fw::function::GSP_RM_ALLOC, &alloc[..]), (fw::function::GSP_RM_ALLOC, &alloc[..]),
+                (fw::function::GSP_RM_ALLOC, &alloc[..]), (fw::function::GSP_RM_ALLOC, &alloc[..]),
+                (fw::function::GSP_RM_CONTROL, &ctrl_ok[..]), (fw::function::GSP_RM_ALLOC, &alloc[..]),
+            ];
+            if let Some(p) = promote {
+                replies.push((fw::function::GSP_RM_CONTROL, p));
+                if fw::rd32(p, 12) == Ok(0) {
+                    replies.push((fw::function::GSP_RM_ALLOC, &alloc[..]));
+                }
+            }
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    let mut bm = [0u64; 4];
+                    g.mem.test_set_pool(0x100_0000, 256, bm.as_mut_ptr());
+                    (g.gr_global_pa[9], g.gr_global_size[9]) = (0x4000_0000, 0x1000);
+                    if vf_res { g.vf.slots[Gfid::new(1).unwrap()].reservation = Some(&RES); }
+                    let mut client = false;
+                    let r = internal_gr_channel_run(g, GOLD, 0, 0, [0; 3], 0x3000, 0x4000, 1, 0x5000, 0x1000, &mut client);
+                    let prep = g.prepare_fecs_event_for_vgpu_host();
+                    (r, g.golden_fecs_promoted, prep, g.gr_global_pa[9], g.mem.int_used)
+                })
+            })
+        };
+
+        // 1. Normal PF capture maps & promotes FECS_EVENT -> blocks vGPU host and retains buffer 9.
+        let (r, prom, prep, pa, used_pf) = run_case(false, Some(&ctrl_ok), 0x7065);
+        assert_eq!((r, prom, prep, pa), (Ok(()), true, false, 0x4000_0000));
+        // 2. Active VF reservation omits FECS_EVENT from both page tables (fewer PT pages) and promotion.
+        let (r, prom, prep, pa, used_vf) = run_case(true, Some(&ctrl_ok), 0x7066);
+        assert_eq!((r, prom, prep, pa), (Ok(()), false, true, 0));
+        assert!(used_vf < used_pf, "VF capture must skip FECS_EVENT map4k ({used_vf} vs {used_pf})");
+        // 3. RM TIMEOUT and published transport timeout both latch golden_fecs_promoted and retain buffer 9.
+        for (p, want_err, id) in [(Some(&ctrl_to[..]), ga10x_gsp::EIO, 0x7067), (None, ga10x_gsp::ETIMEDOUT, 0x7068)] {
+            let (r, prom, prep, pa, _) = run_case(false, p, id);
+            assert_eq!((r, prom, prep, pa), (Err(want_err), true, false, 0x4000_0000));
+        }
+        // 4. Definitive RM rejection leaves golden_fecs_promoted false so buffer 9 can be released.
+        let (r, prom, prep, pa, _) = run_case(false, Some(&ctrl_rej), 0x7069);
+        assert_eq!((r, prom, prep, pa), (Err(ga10x_gsp::EIO), false, true, 0));
+        // 5. Unpublished transport failure leaves golden_fecs_promoted false and allows release.
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x706a, gsp, || {
+                let g = crate::ga10x::get(0x706a).unwrap();
+                (g.gr_global_pa[9], g.gr_global_size[9]) = (0x4000_0000, 0x1000);
+                let reply = g.rm_control_staged(GOLD.client, GOLD_SUBDEV, 0x2080_012b, &mut [0u8; 0x30]);
+                assert_eq!(finish_golden_promote_fecs(g, true, reply), Err(ga10x_gsp::ENODEV));
+                assert!(!g.golden_fecs_promoted && g.prepare_fecs_event_for_vgpu_host() && g.gr_global_pa[9] == 0);
+            });
+        });
     }
 
     /// Verifies Vulkan `SIGKILL` (`vk_trace.err`): `fd=3` holds `C1` (creator of kernel-managed
