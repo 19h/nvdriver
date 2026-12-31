@@ -95,6 +95,8 @@ unsafe extern "C" {
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_invalidate_temp(gpu_id: u32);
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_temp_limits(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     #[cfg(not(any(test, feature = "host")))]
@@ -1417,6 +1419,9 @@ std::thread_local! {
     #[cfg(feature = "host")]
     pub(crate) static TEST_HWMON_TEMP_LIMITS_INVALIDATED: core::cell::Cell<Option<u32>> =
         const { core::cell::Cell::new(None) };
+    #[cfg(feature = "host")]
+    pub(crate) static TEST_HWMON_TEMP_INVALIDATED: core::cell::Cell<Option<u32>> =
+        const { core::cell::Cell::new(None) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1508,6 +1513,20 @@ pub(crate) fn invalidate_voltage_for_hwmon(gpu_id: u32) {
     let _ = gpu_id;
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn invalidate_temp_for_hwmon(gpu_id: u32) {
+    #[cfg(not(test))]
+    // SAFETY: The adapter validates the GPU slot and serializes with readers.
+    unsafe {
+        nv_rs_hwmon_invalidate_temp(gpu_id);
+    }
+    #[cfg(all(test, feature = "host"))]
+    TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(Some(gpu_id)));
+    #[cfg(all(test, not(feature = "host")))]
+    let _ = gpu_id;
+}
+
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1535,8 +1554,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         if power_cap_mw != 0 {
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, 0, 0);
         }
+        let valid_temp_c = temp_c.and_then(ht::gsp_valid_temp_c);
         let mut sample = ht::HwmonSample::from_optional_readings(
-            temp_c,
+            valid_temp_c,
             power_mw,
             gpc_khz,
             mclk_khz,
@@ -1545,6 +1565,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         );
         sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SLOWDOWN, temp_max_mc);
         sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SHUTDOWN, temp_crit_mc);
+        if temp_c.is_some() && valid_temp_c.is_none() {
+            invalidate_temp_for_hwmon(gpu_id);
+        }
         if sample.valid_mask != 0 {
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
@@ -1557,8 +1580,8 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) else {
             return;
         };
-        if let Some(c) = temp_c {
-            f.temp_celsius = c as i32;
+        if temp_c.is_some() {
+            f.set_temp_celsius(valid_temp_c);
         }
         if let Some(mw) = power_mw {
             f.live_power_mw = mw;
@@ -7987,7 +8010,7 @@ mod recovery_tests {
         unsafe { publish_vbios_thermal_channel(raw, extra2, None, true) };
         // SAFETY: `raw` is a valid test `Node` pointer.
         let fail_closed_facts = unsafe { (*raw).gpus.facts_mut(extra2) }.unwrap();
-        fail_closed_facts.temp_celsius = 45;
+        fail_closed_facts.set_temp_celsius(Some(45));
         let mut info_buf = [0u8; 1456];
         assert_eq!(
             nv_rs_core::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(
@@ -10873,15 +10896,11 @@ unsafe fn poll_legacy_hwmon_for_pci_locked(
     // SAFETY: Caller guarantees `pci` is non-null/live and `nv_rs_rmapi_node_lock` is held.
     let Some(temp_c) = (unsafe { read_live_die_temp_celsius(pci, boot0) }) else {
         // Fail-safe (#141): clear stale temperature and report -EIO so hwmon drops stale cache.
-        f.temp_celsius = 0;
+        f.set_temp_celsius(None);
         return Some(-5);
     };
-    let Ok(temp_u32) = u32::try_from(temp_c) else {
-        f.temp_celsius = 0;
-        return Some(-5);
-    };
-    f.temp_celsius = temp_c;
-    out.set_temp_c(temp_u32);
+    f.set_temp_celsius(Some(temp_c));
+    out.set_temp_c(temp_c);
     // SAFETY: `pci` is live and `nv_rs_rmapi_node_lock` is held.
     if let Some(gpc_khz) = unsafe { read_live_nafll_khz(pci, boot0, 0x13_2a58) } {
         f.live_gpc_khz = gpc_khz;
@@ -10988,7 +11007,7 @@ pub(crate) unsafe fn update_live_telemetry(
         // SAFETY: `pci` was null-checked above and `node_guard` holds `nv_rs_rmapi_node_lock`.
         let temp_reading = read_live_die_temp_celsius(pci, f.boot0);
         let bar0_ok = temp_reading.is_some();
-        f.temp_celsius = temp_reading.unwrap_or(0);
+        f.set_temp_celsius(temp_reading);
         // A GV100's fan is not on this pair: it stays at "active, 0 %" on boards whose fan turns.
         // Its speed can only come from the runtime worker (stock divergence SD-145).
         if !f.is_gv100() {
@@ -11161,7 +11180,7 @@ pub(crate) unsafe fn update_live_telemetry(
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
-                Some(f.temp_celsius.max(0) as u32),
+                temp_reading,
                 Some(f.live_power_mw),
                 cur_gpc_khz,
                 f.reported_mclk_khz(),
@@ -11404,7 +11423,11 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
         assert_eq!(fixture_hwmon_update_sample_calls(), 3);
 
         // Non-zero PCI transport error on PTHERM fails closed even when the register value is valid.
-        (*node).gpus.facts_mut(p40_gpu).unwrap().temp_celsius = 45;
+        (*node)
+            .gpus
+            .facts_mut(p40_gpu)
+            .unwrap()
+            .set_temp_celsius(Some(45));
         fixture_mmio_set(0x20460, 0x2000_1e40);
         fixture_mmio_fail_read_nth(0x20460, 1);
         assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -5);
@@ -11440,6 +11463,89 @@ fn gp100_gp102_hwmon_poll_admits_pascal_boards_and_fails_closed() {
             assert_eq!(sample.temp_mc, exp_temp_mc);
             assert_eq!(sample.gpc_mhz, exp_gpc_mhz);
             assert_eq!(fixture_hwmon_update_sample_calls(), exp_calls);
+        }
+
+        // Cold-ambient 0 C and sub-zero PTHERM readings on Tesla P40 publish valid millidegrees C
+        // and mark GpuFacts::known_temp_celsius() rather than failing closed with -EIO.
+        {
+            let engine = (*test_engine_pool()).test_engine();
+            engine.gpu_id = p40_gpu;
+            engine.active = true;
+            engine.pci = pci;
+        }
+        for (raw_temp, exp_c, exp_temp_mc, exp_calls) in [
+            (0x2000_0000u32, 0i32, 0i32, 7u32),
+            (0x2001_f400u32, -12i32, -12_000i32, 8u32),
+        ] {
+            sample = HwmonSample::default();
+            fixture_mmio_set(0x20460, raw_temp);
+            fixture_mmio_set(0x13_2a58, 0x3020_00bd);
+            assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -19);
+            assert_eq!(sample.valid_mask, VALID_TEMP | VALID_GPC_CLK);
+            assert_eq!(sample.temp_mc, exp_temp_mc);
+            assert_eq!(fixture_hwmon_update_sample_calls(), exp_calls);
+            assert_eq!(
+                (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
+                Some(exp_c)
+            );
+        }
+
+        // GA10x publish path: a rejected temperature (0 or 151) clears prior known_temp_celsius
+        // and omits VALID_TEMP, whereas an absent temperature (None) leaves prior facts intact.
+        ga10x_publish_telemetry(p40_gpu, Some(65), None, None, None, None, None, 0, 0, 0);
+        assert_eq!(
+            (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
+            Some(65)
+        );
+        assert_eq!(fixture_hwmon_update_sample_calls(), 9);
+        fixture_hwmon_update_sample_last(
+            &mut pub_gpu,
+            &mut pub_mask,
+            &mut pub_temp_mc,
+            &mut pub_gpc_mhz,
+        );
+        assert_eq!(
+            (pub_gpu, pub_mask, pub_temp_mc),
+            (p40_gpu, VALID_TEMP, 65_000)
+        );
+        // Absent reading (None) keeps prior facts intact and neither publishes nor invalidates temp.
+        TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(None));
+        ga10x_publish_telemetry(p40_gpu, None, None, None, None, None, None, 0, 0, 0);
+        assert_eq!(
+            (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
+            Some(65)
+        );
+        assert_eq!(fixture_hwmon_update_sample_calls(), 9);
+        assert_eq!(TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()), None);
+        // Rejected reading (0 or 151) clears prior known_temp_celsius and invalidates cached hwmon temp.
+        for rejected in [0u32, 151u32] {
+            (*node)
+                .gpus
+                .facts_mut(p40_gpu)
+                .unwrap()
+                .set_temp_celsius(Some(65));
+            TEST_HWMON_TEMP_INVALIDATED.with(|last| last.set(None));
+            ga10x_publish_telemetry(
+                p40_gpu,
+                Some(rejected),
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(
+                (*node).gpus.facts(p40_gpu).unwrap().known_temp_celsius(),
+                None
+            );
+            assert_eq!(fixture_hwmon_update_sample_calls(), 9);
+            assert_eq!(
+                TEST_HWMON_TEMP_INVALIDATED.with(|last| last.get()),
+                Some(p40_gpu)
+            );
         }
     }
 }
