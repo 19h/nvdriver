@@ -4412,11 +4412,24 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
+        // The 0x20801210 control may have arrived before this first bind: its
+        // compute mode is on the group and is written into the new MAIN image here,
+        // before the group can run. Later lookups return the image and write nothing.
+        let compute_preempt_mode = if node.gpus.props.v100_cilp {
+            node.classes
+                .channels
+                .group(client, info.group)
+                .map_or(0, |group| group.compute_preemption as u32)
+        } else {
+            0
+        };
         let (ctx_vram, ctx_size) = if info.runlist == 0 {
             match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                Some(eng) => {
-                    eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
-                }
+                Some(eng) => eng.gr_context_buffer_for_group(
+                    info.group_id,
+                    &node.classes.channels,
+                    compute_preempt_mode,
+                )?,
                 None => (0, 0),
             }
         } else {
@@ -4735,7 +4748,7 @@ pub(crate) fn stop_live_channel(
     let eng = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)?;
     // `mark_stopped` keeps the channel itself off. A sibling that could not be enabled again does
     // not change that this channel is stopped: the table owes that enable and tries it again.
-    let (stopped, _) = channels.with_group_disabled(eng, client, group, |eng| {
+    let (stopped, _) = channels.with_group_disabled(eng, client, group, |eng, _| {
         eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance)
     });
     Some(stopped)
@@ -23720,6 +23733,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
             return EINVAL;
         }
         (&mut *node).gpus.force_p2p = force_p2p;
+        0
+    }
+}
+
+/// Publishes the `v100_cilp` module parameter to the RM core (SystemProps).
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_v100_cilp(node: *mut Node, enabled: u32) -> i32 {
+    // SAFETY: `valid` checks that `node` is a non-null pointer to an initialized Node before
+    // the write, and the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).gpus.props.v100_cilp = enabled != 0;
         0
     }
 }
