@@ -328,6 +328,7 @@ pub mod uvm_kchan;
 pub mod uvm_push;
 pub mod vbios_devinit;
 pub mod vbios_image;
+pub mod vbios_memclk;
 pub mod vbios_vdt50;
 pub mod vbios_voltage_map;
 pub mod vbios_voltage_map_eval;
