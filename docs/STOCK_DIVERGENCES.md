@@ -3002,8 +3002,9 @@ Existing entries keep their original numbers.
   `GspFwSRMeta` in every case. 615.71.09 and 620.85.02 do the same with GMCAPI `GSP_SUSPEND` in place of the RPC.
 - **nvdriver:** Booter Unload gets it only when the RPC succeeded (615: the request was sent) and the core reported that
   it is suspended. With 615 a report does not count when GSP-RM is marked fatal or the GPU is gone by the end of the
-  same round; stock's `_kgspRpcDrainEvents` takes it before `_kgspRpcSanityCheck` looks. Otherwise the save fails and
-  the normal teardown follows. `sleep_save_vram` reaches this on AD10x with 615, and `gsp_sleep_selftest=1` there, on
+  same round; stock's `_kgspRpcDrainEvents` takes it before `_kgspRpcSanityCheck` looks. Nor does it count after a
+  falcon request of GSP-RM failed, because GSP-RM shows the same mailbox bit while it waits for one. Otherwise the save
+  fails and the normal teardown follows. `sleep_save_vram` reaches this on AD10x with 615, and `gsp_sleep_selftest=1` there, on
   GA10x with 615, on GA10x and AD10x with 620, and on Turing with 580, 615 and 620.
 - **Why:** a state that GSP-RM did not finish must not be booted again.
 - **Stock's likely reason:** guess: it has no other way on once the system goes to sleep.
@@ -6995,4 +6996,33 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Guess: stock leaves `params[0] = 0` on unlicensed/bare-metal boards where no vGPU license record is loaded.
 - **Suspect it when:** A mediated VF guest inspects `params[0]` from `0x2081_0108` expecting `0` (unlicensed) or reads accompanying license table entries inconsistent with `params[0] == 1`.
 - **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295b`).
+- **Status:** open.
+## GSP-RM falcon requests (GMCAPI)
+
+### SD-1818: a failed falcon request of GSP-RM stops the transport at once
+
+- **Stock:** 620.85.02 `_kgspRpcDrainOneEvent` (`kernel_gsp.c:2116`) prints `GMCAPI event 0x%08x failed` and returns
+  `NV_OK`, so RPCs are still sent. If GSP-RM stays suspended for the request, they time out, and at the latest the third
+  timeout (`RmGspRpcTimeoutGpuResetThreshold`, `kernel_gsp.c:3888`, `:4075`) sets `bFatalError`.
+- **nvdriver:** the first failed or refused falcon request (`EXEC_GENERIC_BOOTLOADER`, `EXEC_HS_BINARY`) stops the
+  transport: every later RPC fails with `ENODEV` until the GPU is booted again, and a sleep does not save GSP-RM.
+- **Why:** GSP-RM may still be suspended for the request. Each RPC would then wait for its whole deadline under the RM
+  lock, and the mailbox bit that says "suspended for a sleep" would be ambiguous.
+- **Stock's likely reason:** guess: a request can fail without leaving GSP-RM suspended, and the timeout count already
+  ends the other case.
+- **Suspect it when:** the log has `GSP-RM transport stopped after a failed falcon request` and every RM call that
+  needs GSP-RM fails from there on, where stock logs one failed event and keeps working. Calls the kernel side answers
+  itself, such as `GPU_GET_ID` on an existing subdevice, still succeed.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`failed_falcon_request`).
+- **Status:** open.
+
+### SD-1818b: a context buffer in register memory cannot be mapped by UVM
+
+- **Stock:** 620.73.04 `nvGpuOpsGetChannelResourcePtes` (`nv_gpu_ops.c:11176-11179`) accepts `ADDR_REGMEM` besides system
+  and video memory. 580.178.04 and 615.71.09 refuse it with `NV_ERR_NOT_SUPPORTED`.
+- **nvdriver:** `get_channel_resource_ptes` refuses it for every release.
+- **Why:** nothing here hands out such a buffer, and the open sources do not show which GPU has one.
+- **Stock's likely reason:** 620 counts a "GTA work queue" among the context buffers (comment at `nv_gpu_ops.c:361`).
+- **Suspect it when:** registering a channel with UVM fails with `NV_ERR_NOT_SUPPORTED` on a GPU newer than Blackwell.
+- **Code:** `src/nvidia/src/uvm/channel.rs` (`get_channel_resource_ptes`, stock divergence SD-1818b).
 - **Status:** open.
