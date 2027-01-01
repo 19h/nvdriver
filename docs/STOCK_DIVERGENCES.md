@@ -7161,3 +7161,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** A default non-GPL build does not auto-reclaim retained DMA on physical hot-unplug, does not detect IOMMU domain changes on retained claims, does not register the Tegra194 platform driver (`tegra_gv11b=1`), or misses a pre-6.9 non-x86 arbiter-selected primary display GPU.
 - **Code:** `kernel-open/nvidia/pci_adapter.c`, `kernel-open/nvidia/pci_dma_retention.c`, `kernel-open/nvidia/pci_driver.c`, `kernel-open/nvidia/platform_driver.c` (`stock divergence SD-5223`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_BUS_NOTIFIER=1`, `-DNV_RS_GPL_IOMMU=1`, `-DNV_RS_GPL_PLATFORM=1`, `-DNV_RS_GPL_SRIOV=1`, `-DNV_RS_GPL_FLR=1`, `-DNV_RS_GPL_PM_RUNTIME=1`).
+
+### SD-5221: Default non-GPL module builds disable kernel hwmon device registration
+
+- **Stock:** 580.178.04 exposes telemetry through RM/NVML (and `nvdriver`'s `hwmon_adapter.c` optionally registers a Linux `hwmon` device via `EXPORT_SYMBOL_GPL` `hwmon_device_register_with_info` and `sysfs_emit`).
+- **nvdriver:** Default non-GPL `KBUILD_MODNAME` builds compile `hwmon_adapter.c` against its disabled stub unless `-DNV_RS_GPL_HWMON=1` is passed; RM/procfs telemetry paths remain active.
+- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so `nvidia_rs.ko` imports zero `EXPORT_SYMBOL_GPL` kernel symbols.
+- **Stock's likely reason:** Upstream Linux exports `hwmon_device_register_with_info` as `EXPORT_SYMBOL_GPL`.
+- **Suspect it when:** `lm-sensors` or `/sys/class/hwmon/` does not show an `nvdriver` hwmon node on a default non-GPL build.
+- **Code:** `kernel-open/nvidia/hwmon_adapter.c` (`stock divergence SD-5221`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_HWMON=1`).
