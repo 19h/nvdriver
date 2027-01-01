@@ -7224,3 +7224,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** Cross-PID `gpu-prio` tracking, LSM capability checks on `/proc/driver/nvidia/gpu-prio`, `/sys/module/nvidia` symlink, compat class devnodes, or PAT WC high-order page pooling behave differently on a default non-GPL build.
 - **Code:** `kernel-open/nvidia/rmapi_node.c` (`stock divergence SD-5243`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_PID_NS=1`, `-DNV_RS_GPL_CLASS_DEVICE=1`, `-DNV_RS_GPL_SYSFS=1`, `-DNV_RS_GPL_IOMMU=1`; PAT WC and order-0 fallbacks have no opt-in macro).
+
+### SD-5247: Default module builds disable HMM/MMU-notifier, kernel tracepoint registration, and HDA codec dynamic-power wake
+
+- **Stock:** OGKM 580.178.04 / 615.71.09 (`kernel-open/nvidia-uvm/uvm_hmm.c`, `kernel-open/nvidia/nv.c`, tracepoints) builds with `MODULE_LICENSE("Dual MIT/GPL")` and links against `EXPORT_SYMBOL_GPL` HMM mirror (`hmm_range_fault`, `mmu_interval_notifier_*`), tracepoint registration, and `pm_runtime_*` HDA codec wake symbols.
+- **nvdriver:** Every default `KBUILD_MODNAME` module build (regardless of `MODULE_LICENSE`) compiles `hmm_adapter.c` against its non-HMM fallback (returning `-EOPNOTSUPP` for notifier registration, which the UVM caller translates to refusing pageable access), compiles `nv_rs_trace.c` emitters as no-ops, and makes `nv_rs_modeset_audio_dynamic_power_get()` return `0` without waking HDA codec children, unless `-DNV_RS_GPL_HMM=1`, `-DNV_RS_GPL_TRACEPOINTS=1`, or `-DNV_RS_GPL_PM_RUNTIME=1` is passed (which requires a GPL-compatible `MODULE_LICENSE`).
+- **Why:** Required for #5214 (`LicenseRef-MITNC-1.1` module licensing) so these objects import zero `EXPORT_SYMBOL_GPL` kernel symbols.
+- **Stock's likely reason:** Guess: upstream Linux marks HMM mirror, tracepoint registration, and runtime-PM device-link symbols `EXPORT_SYMBOL_GPL`; stock avoids `modpost` failure via dual MIT/GPL module licensing.
+- **Suspect it when:** Pageable HMM UVM fault servicing (`uvm_r620_faults=3`) fails to register pageable access, `trace-cmd record -e nvidia_rs` records no events, or HDMI/DP HDA audio codecs stay runtime-suspended during display bring-up on a default module build.
+- **Code:** `kernel-open/nvidia/hmm_adapter.c`, `kernel-open/nvidia/nv_rs_trace.c`, `kernel-open/nvidia/nv_rs_trace.h`, `kernel-open/nvidia/modeset_iface_exports.c` (`stock divergence SD-5247`).
+- **Status:** open (opt-in via `-DNV_RS_GPL_HMM=1`, `-DNV_RS_GPL_TRACEPOINTS=1`, `-DNV_RS_GPL_PM_RUNTIME=1` with a GPL-compatible module license).
