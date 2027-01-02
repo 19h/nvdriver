@@ -265,7 +265,7 @@ fn gsp_clk_any_override_configured() -> bool {
 
 #[cfg(test)]
 std::thread_local! {
-    static TEST_GMC_MAJOR: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+    static TEST_GMC_PROFILE: core::cell::Cell<Option<&'static nv_rs_core::profile::DriverProfile>> = const { core::cell::Cell::new(None) };
     static TEST_GPC_OFFSET: core::cell::Cell<i32> = const { core::cell::Cell::new(0) };
 }
 
@@ -1717,7 +1717,13 @@ impl Ga10xGpu {
         // The 615 export table lists none of the GSS-legacy clock/perf controls (its NVML calls
         // reach GSP-RM through the gmc pass-through): there an absent entry uses the observed
         // size, while a listed one must still match.
-        match nv_rs_core::rmapi::server::control_info(cmd) {
+        let method = nv_rs_core::rmapi::server::control_info(cmd);
+        #[cfg(test)]
+        let method = match TEST_GMC_PROFILE.with(|current| current.get()) {
+            Some(profile) => profile.tables.methods.iter().find(|method| method.id == cmd),
+            None => method,
+        };
+        match method {
             Some(m) => m.param_size as usize == bytes,
             None => self.gmc(),
         }
@@ -1729,8 +1735,8 @@ impl Ga10xGpu {
             .gmc()
             .then(|| {
                 #[cfg(test)]
-                if let Some(major) = TEST_GMC_MAJOR.with(|major| major.get()) {
-                    return major;
+                if let Some(profile) = TEST_GMC_PROFILE.with(|current| current.get()) {
+                    return profile.major();
                 }
                 nv_rs_core::profile::current().major()
             });
@@ -9942,18 +9948,18 @@ mod tests {
         }
     }
 
-    struct Release;
+    struct Release(Option<&'static nv_rs_core::profile::DriverProfile>);
 
     impl Release {
         fn select(major: u32) -> Self {
-            super::TEST_GMC_MAJOR.with(|current| current.set(Some(major)));
-            Self
+            let profile = nv_rs_core::profile::PROFILES.iter().copied().find(|p| p.major() == major).unwrap();
+            Self(super::TEST_GMC_PROFILE.with(|current| current.replace(Some(profile))))
         }
     }
 
     impl Drop for Release {
         fn drop(&mut self) {
-            super::TEST_GMC_MAJOR.with(|current| current.set(None));
+            super::TEST_GMC_PROFILE.with(|current| current.set(self.0));
             super::TEST_GPC_OFFSET.with(|offset| offset.set(0));
         }
     }
