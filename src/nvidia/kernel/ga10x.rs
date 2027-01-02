@@ -265,6 +265,7 @@ fn gsp_clk_any_override_configured() -> bool {
 
 #[cfg(test)]
 std::thread_local! {
+    static TEST_GMC_MAJOR: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
     static TEST_GPC_OFFSET: core::cell::Cell<i32> = const { core::cell::Cell::new(0) };
 }
 
@@ -1726,7 +1727,13 @@ impl Ga10xGpu {
     fn clk_domains_info_bytes(&self) -> Option<usize> {
         let gmc_major = self
             .gmc()
-            .then(|| nv_rs_core::profile::current().major());
+            .then(|| {
+                #[cfg(test)]
+                if let Some(major) = TEST_GMC_MAJOR.with(|major| major.get()) {
+                    return major;
+                }
+                nv_rs_core::profile::current().major()
+            });
         nv_rs_core::gpu::gsp_clk_offset::get_info_bytes(gmc_major)
     }
 
@@ -9935,11 +9942,18 @@ mod tests {
         }
     }
 
-    /// The other tests run without a driver profile.
     struct Release;
+
+    impl Release {
+        fn select(major: u32) -> Self {
+            super::TEST_GMC_MAJOR.with(|current| current.set(Some(major)));
+            Self
+        }
+    }
+
     impl Drop for Release {
         fn drop(&mut self) {
-            nv_rs_core::profile::select(None);
+            super::TEST_GMC_MAJOR.with(|current| current.set(None));
             super::TEST_GPC_OFFSET.with(|offset| offset.set(0));
         }
     }
@@ -10007,11 +10021,8 @@ mod tests {
     /// 908 B block; with 580's 904 B GSP-RM refuses the request and no offset is applied.
     #[test]
     fn clock_offsets_use_the_info_layout_of_the_gsp_rm_release() {
-        use nv_rs_core::profile;
-        for (release, info_bytes, records) in [("615.71.09", 904usize, 8usize), ("620.73.04", 908, 12)] {
-            let index = profile::PROFILES.iter().position(|p| p.version == release).unwrap();
-            profile::select(Some(index));
-            let _release = Release;
+        for (release, info_bytes, records) in [(615, 904usize, 8usize), (620, 908, 12)] {
+            let _release = Release::select(release);
 
             let mut info = std::vec![0u8; info_bytes];
             fw::wr32(&mut info, 0, 0xff).unwrap();
@@ -10029,7 +10040,7 @@ mod tests {
             let mut control = std::vec![0u8; co::CONTROL_BYTES];
             fw::wr32(&mut control, 0, 0xff).unwrap();
             fw::wr32(&mut control, 4, 3).unwrap();
-            if release == "620.73.04" {
+            if release == 620 {
                 let disabled = reply(0, co::CMD_CLK_DOMAINS_GET_INFO, &info);
                 crate::ga10x_gsp::with_test_gmc_status(&[(NVDM_TYPE_RM_RPC, &disabled)], |gsp| {
                     with_test_control_gpu(0x0007_0a02, gsp, || {
@@ -10152,10 +10163,7 @@ mod tests {
     /// An unknown info size skips sysfs offsets and discovery, but forwards the userspace SET.
     #[test]
     fn clock_offsets_are_not_sent_to_a_release_with_an_unknown_info_size() {
-        use nv_rs_core::profile;
-        let index = profile::PROFILES.iter().position(|p| p.major() == 621).unwrap();
-        profile::select(Some(index));
-        let _release = Release;
+        let _release = Release::select(621);
         crate::ga10x_gsp::with_test_gmc_status(&[], |gsp| {
             assert_eq!(crate::ga10x_gsp::test_gmc_command_head(gsp), 0);
             with_test_control_gpu(0x0007_0a03, gsp, || {
