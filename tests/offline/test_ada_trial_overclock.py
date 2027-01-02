@@ -312,7 +312,9 @@ class TestClockOffsetCheck(unittest.TestCase):
             mul=lambda index, factor, out: out.copy_([word * factor for word in index]))
         with mock.patch.object(check, "BLOCK_WORDS", 2):
             check.check_vram(torch, 0, 1, False, out)
-        self.assertEqual(out["wrong_words"], 2 if shared else 1)
+        # The index fault changes one word in the counter and one in each block.
+        expected = 2 if shared else 1 if pattern_fault else 3
+        self.assertEqual(out["wrong_words"], expected)
 
     def test_waits_until_the_offsets_are_there(self):
         now = [0.0]
