@@ -184,16 +184,16 @@ cp "$PREP/reference-clock-check.json" "$RUN/reference/"; oc_snapshot_reference "
 die() { echo "die $1"; exit 1; }
 PREP=$RUN
 prepare() {
-    mkdir -p \"$PREP\""" + setup + "    echo prepared\n}\n"
+""" + '    mkdir -p "$PREP"' + setup + "    echo prepared\n}\n"
         for first, second in (("1", "0"), ("0", "1")):
             result, _ = self.shell(f'OVERCLOCK={first} prepare; (exec 8>&-; OVERCLOCK={second} prepare)', body)
             self.assertRegex(result.stdout, r"^prepared\ndie another prepare is running in ")
 
     def test_reference_of_another_preparation_is_refused(self):
-        body = functions("oc_stage_reference") + """
+        body = functions("sha_of", "oc_stage_reference") + """
 die() { echo "die $1"; exit 1; }
 PREP=$RUN CONF=$RUN/config; mkdir "$RUN/stage"; echo '{"passed": true}' > "$PREP/reference-clock-check.json"
-""" + "\n".join(re.findall(r"(?m)^(?:sha_of|sha_ok|cfg)\(\) .*$", SCRIPT.read_text()))
+""" + "\n".join(re.findall(r"(?m)^(?:sha_ok|cfg)\(\) .*$", SCRIPT.read_text()))
         record = 'echo "SHA256_reference_clock_check=$(sha_of "$PREP/reference-clock-check.json")" > "$CONF"; '
         stage = 'oc_stage_reference "$RUN/stage"; cat "$RUN/stage/reference-clock-check.json"'
         for change, code in (("", 0), ("echo {} > $PREP/reference-clock-check.json; ", 1), (": > $CONF; ", 1),
@@ -216,7 +216,7 @@ PREP=$RUN CONF=$RUN/config; mkdir "$RUN/stage"; echo '{"passed": true}' > "$PREP
 die() { echo "$1" >&2; exit 1; }
 PREP=$RUN
 """ + 'mkdir -p "$PREP"' + setup + """
-TRIAL_FORM=620 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI=1 B_CUDA_BASIC=1 B_PARITY=1"""
+TRIAL_FORM=620 SKIP_PERF=1 B_INSMOD=1 B_NODES=1 B_FIRST_OPEN=1 B_SMI=1 B_FB_STATS=1 B_CUDA_BASIC=1 B_PARITY=1"""
         got = [self.shell("worst_case_minutes", body, steps=steps, OVERCLOCK="1")[0].stdout
                for steps in ("60:0 120:0 120:500", "60:0\n120:0\n120:500", "60:0")]
         self.assertEqual(got[0], got[1])
