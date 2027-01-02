@@ -818,7 +818,8 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** a closed loop can lower a clock when the rail droops. This is read from the design.
 - **Suspect it when:** a clock above 1290 MHz runs lower than asked (`GV100 P0 GPC NDIV request capped`), or a GV100
   takes more power or has a higher rail there than before. The curve does not show that a die is stable.
-- **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs` (`floor_uv`, `cap`), `src/nvidia/kernel/pmu_bringup.rs`
+- **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs` (`floor_uv`, `cap`), `src/nvidia/src/gpu/vfe_eval.rs` (the
+  calculation, with the rules of NVIDIA's PMU program), `src/nvidia/kernel/pmu_bringup.rs`
   (`cap_on_rail`, `runtime_startup_card_rail`), `src/nvidia/src/gpu/gv100_p0_boost.rs` (`vid_duty_on_card`); comment
   `stock divergence SD-5031`.
 - **Status:** open. Commit `5b281e75a` ran at 1380 MHz on a Tesla V100 PCIe (fuse 1959) and a Quadro GV100 (fuse
@@ -7691,4 +7692,23 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Guess: stock assumes the BAR0 aperture is accessible during the early flush-timeout diagnostic hook and relies on higher-level surprise-removal / error handling.
 - **Suspect it when:** `EarlyHooks::flush_timeout_diagnostic` returns `NV_ERR_INVALID_STATE` (`0x40`) and skips the `0x15f8` write when reading `FLUSH_RECOVERY`.
 - **Code:** `src/nvidia/src/gpu/gp106_early.rs` (`flush_timeout_diagnostic`, comment `stock divergence SD-5362`).
+- **Status:** open.
+
+## Voltage equations (VFE) of Pascal and Volta
+
+### SD-5563: the VFE evaluator refuses some inputs that stock's PMU program calculates
+
+- **Stock:** the evaluator of the PMU programs of 580.178.04 (GP100 `0x15700`, GP102 to GP108 `0x1fb2c`, GV100
+  `0x1bf6a`) checks none of these: a range that is upside down gives one of its ends, an infinite value is limited like any
+  other, and an answer that does not fit the 32-bit result becomes another number (3e9 gives -1294967296). The start
+  program in the VBIOS adds the parts of a type 4 equation in 32 bits without a check.
+- **nvdriver:** `vfe_eval` refuses a range that is upside down, a coefficient or a value that is not finite, an answer of
+  2^31 or more or of -2^31 or less (also exactly -2^31, which would fit), a type 4 equation with a negative low end, and a
+  type 4 sum that does not fit 32 bits. It also refuses more than 8 levels of variables and more than 256 steps.
+- **Why:** such a voltage or clock is wrong, and no known VBIOS needs it. In the tables of 369 VBIOS images (70 different
+  ones) one GP107 image has one such equation, with coefficients that are not numbers.
+- **Stock's likely reason:** Guess: NVIDIA checks the tables when it makes the VBIOS.
+- **Suspect it when:** a GV100 reports that the V/F curve of the card is not used, or a GP100 rail limit is an error,
+  with a VBIOS that is not among these.
+- **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`; comment `Stock divergence SD-5563`).
 - **Status:** open.
