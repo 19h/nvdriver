@@ -739,12 +739,13 @@ Existing entries keep their original numbers.
   `libnvidia-ml.so.620.85.02` (`0x119c1d`) do not use the client controls (`0x20809030`) and their caller falls back to
   the domain-group controls `0x20809019` / `0x2080901b`.
 - **nvdriver:** with the byte zero, the `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` sequence stops after `0x20809029`. No
-  offset is applied, no retry is made and nothing is logged.
+  offset is applied, no retry is made and the kernel log says so.
 - **Why:** the parameters are implemented only through the client controls; the domain-group path is not implemented
   for them.
 - **Stock's likely reason:** guess: these chips take VF offsets only through the domain group.
-- **Suspect it when:** the offset parameters silently have no effect on a native 620 GSP-RM, for example on a TU10x,
-  whose GSP-RM answers zero by static analysis (`BootId::clk_client_vf_offsets`).
+- **Suspect it when:** the offset parameters have no effect on a native 620 GSP-RM and the log has
+  `GSP clock offsets not applied: GSP-RM selects the domain-group controls`, for example on a TU10x, whose GSP-RM
+  answers zero by static analysis (`BootId::clk_client_vf_offsets`).
 - **Code:** `src/nvidia/kernel/ga10x.rs` (`apply_clock_offsets_locked`), comment `stock divergence SD-3719b`; the test of
   the byte is in `src/nvidia/src/gpu/gsp_clk_offset.rs` (`uses_client_controls`).
 - **Status:** open.

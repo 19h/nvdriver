@@ -1918,6 +1918,14 @@ impl Ga10xGpu {
                 // stock divergence SD-3719b: no offsets where 620 GSP-RM selects the domain-group controls.
                 if !co::uses_client_controls(info) {
                     ga10x_gsp::free(raw);
+                    ga10x_gsp::note(
+                        self.pci,
+                        b"GSP clock offsets not applied: GSP-RM selects the domain-group controls (gpc, mem MHz)\0",
+                        i64::from(gpc_mhz) as u64,
+                        i64::from(mem_mhz) as u64,
+                        0,
+                        0,
+                    );
                     return true;
                 }
                 co::parse_prog_domains(info)

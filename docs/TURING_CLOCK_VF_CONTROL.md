@@ -71,7 +71,7 @@ the `ga10x*.rs` path that TU102 uses with default `ga10x_gsp=1`
   at `+0x0c` instead of `+0x08` (`gsp_clk_offset::get_info_bytes`). Its size on 621 is not known, so offsets are not
   sent there and the log says so;
 - on 620, GET_INFO byte `+0x08` must select client controls. Zero selects domain-group controls,
-  so the sysfs offset sequence stops after GET_INFO;
+  so the sysfs offset sequence stops after GET_INFO and the log says so;
 - a live client/subdevice (`ga10x.rs`).
 
 The sequence is pure GSP-RM RPCs (no BAR0 writes):
