@@ -66,8 +66,7 @@
 # are added (an existing file with different content is never overwritten).
 #
 # GSP_RM=<release> of a compiled-in driver profile (src/nvidia/src/profile/v<major>_<minor>_<patch>.rs, listed by
-# tools/desktop_release.sh), e.g. `sudo env GSP_RM=615.71.09 bash tools/ada_single_gpu_trial.sh run` (with `env`:
-# sudo-rs 0.2.1 ignores `sudo GSP_RM=...` with only a warning, and the trial then boots 580); a major alone
+# tools/desktop_release.sh), e.g. `sudo GSP_RM=615.71.09 bash tools/ada_single_gpu_trial.sh run`; a major alone
 # (GSP_RM=615) names its profile when exactly one of that major is compiled in. Boots that release's GSP-RM
 # instead (insmod ... ga10x_gsp_rm=<release> driver_version=<release>) from the files the installed driver of that
 # release put under /lib/firmware/nvidia/<release>/ (gsp_ga10x.bin, ucodes_ga10x.bin; nothing is installed or
@@ -746,9 +745,9 @@ starts with 'linux':
 
 boot with Ctrl-X, do not start X, log in on a text console and run ONE of:
 
-$([ "$VULKAN" != 1 ] || echo "  sudo env VULKAN=1 bash $SELF run       (580 run with the Vulkan test)")
+$([ "$VULKAN" != 1 ] || echo "  sudo VULKAN=1 bash $SELF run       (580 run with the Vulkan test)")
 $(for r in $(nv_rs_profile_releases); do
-    printf '  sudo env GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
+    printf '  sudo GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
 done)
   sudo bash $SELF run                (GSP-RM 580.178.04 with the 580 userspace prepared here)
 
@@ -1145,7 +1144,7 @@ All results go to $PREP/run-<time>/. At the end, or when a step hangs, the machi
 itself (sysrq: sync, read-only remount, restart). Worst case about $(worst_case_minutes) minutes; if nothing has
 happened after that, press the reset button. Then boot normally and run: bash $SELF report
 EOF
-    printf 'Type YES to start with GSP-RM %s: ' "$TRIAL_REL"
+    printf 'Type YES to start: '
     read -r b
     [ "$b" = YES ] || die "not started"
     # the prompt may have been open a while: the kernel must still be as healthy as when the checks above ran
