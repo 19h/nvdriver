@@ -7145,6 +7145,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
 
+### SD-5596: Host-side fail-closed GP102 Boost 3.0 VBIOS admission gate
+
+- **Stock:** In the GP102 (`10de:1b06`, 580.178.04) mmiotrace (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`, L753760-L761790 `PMGR_2A`/`PMGR_27`/`PMGR_28`, L808915-L809692 `VFE_EQU_MONITOR_SET`/`GET`, and `CLK_01` `dom[0]+0x24 = 0x000251c0`; summarized in `SD-3973`), stock RM serializes board-level sensor/power/clock descriptors into PMU BOARDOBJGRP RPCs and delegates power/thermal capping to the PMU falcon rather than enforcing a host-side admission gate with `Boost3Refusal` codes.
+- **nvdriver:** `gp10x_boost3_vbios` parses and structurally validates the GP102 BIT `P` v2 (`+0x28`, `+0x2c`, `+0x50`, `+0x68`, `+0x98`) and DCB 4.1 (`I2C`/`EXTDEV`) tables on the host before enabling the host-side `SD-3973` governor (`gp10x_boost3_governor`), failing closed with `Boost3Refusal` on any truncated extent, bad DCB signature/stride, invalid/unset Power Policy `tgpPolicyIdx` (`+0x0a`) or non-`TOTAL_GPU` ch-0 target row, duplicate/conflicting INA3221 records, out-of-range sensor reference, fractional UFXP8.8 shunt (integer whole mOhm `<= 20` matching `Ina3221Config` and GP102 5.0 mOhm shunts), or out-of-bounds limit, and applying an `84 C` default target only when a passive Tesla P40 VBIOS explicitly omits a thermal policy target.
+- **Why:** Host-side power/thermal cap regulation (`SD-3973`) needs verified board power limits, thermal targets, factory OC offset, `rel_vfe` index, and INA3221 I2C coordinates up front so malformed or unrecognized boards stay safely at rated P0 clocks without programming unverified PMGR or clock parameters.
+- **Stock's likely reason:** Guess: Stock RM offloads policy enforcement to signed PMU firmware and does not run a host-side admission gate.
+- **Suspect it when:** A GP102 board declines Boost 3.0 with a `Boost3Refusal` diagnostic code, or a passive Tesla P40 uses the `84 C` default thermal target when its VBIOS reports `GPU Target Temperature: N/A`.
+- **Code:** `src/nvidia/src/gpu/gp10x_boost3_vbios.rs` (`Boost3VbiosConfig::from_rom`, `Boost3Refusal`).
+- **Status:** open (standalone core parser paired with `SD-3973`; runtime wiring follows).
+
 
 ### SD-2373: GV100 compute preemption mode is opt-in and GFXP is refused
 
